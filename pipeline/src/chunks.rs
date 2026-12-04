@@ -2,7 +2,7 @@
 //! 점 = i16 × 3(기준 자세 좌표, mm) + 색 u8 × 3, 청크 안에서만 칸(--scene-vox)으로 겹침을 거른다(본 키프레임 수 ≥ --pts-obs 인 칸만 점).
 //! 루프 클로저 · 수평 맞춤은 점을 다시 쌓지 않고 청크 기준 자세만 고친다(청크에 든 첫 보관 장면의 고친 위치 × 그 장면에서 본 청크 자세) → 뷰어는 바뀐 자세만 받는다.
 //! 누적: 점은 버리지 않고(새 지도 · 다시 이어짐 · 다시 쌓기 모두), 새 장면 점은 이미 점이 있는 칸(세계 좌표 --scene-vox 칸, 다른 청크 포함, 고친 자세 기준)이면 건너뛰어
-//! 빈 곳만 채운다(같은 곳을 다시 돌아도 점이 늘지 않음). 이미 있는지는 DUP_CELL 칸에 점이 DUP_MIN 개 넘게 있는지로 본다.
+//! 빈 곳만 채운다(같은 곳을 다시 돌아도 점이 늘지 않음). 이미 있는지는 세계 칸(점 칸 × DUP_RATIO)에 점이 DUP_MIN 개 넘게 있는지로 본다.
 //! 파일: chunks/<판>/c<id>.bin = u32 n + n × i16 xyz(mm, little-endian) + n × u8 rgb. 목록은 view.json scene_points.submap
 use crate::geom::*;
 use std::collections::{HashMap, HashSet};
@@ -12,9 +12,9 @@ use std::path::Path;
 pub const CHUNK_M: f64 = 0.6;
 pub const CHUNK_DEG: f64 = 25.0;
 pub const CHUNK_KF: u32 = 30;
-/// 이미 점이 있는지 보는 세계 칸(m)과 그 칸이 찼다고 볼 점 수: 같은 곳을 다시 볼 때 위치가 1 – 2 cm 어긋나도 새 점으로 세지 않게
-/// 점 칸(--scene-vox, 1 cm)보다 굵게. 3 cm 칸에 표면 점은 보통 9 개 안팎이라 3 개부터 참
-pub const DUP_CELL: f64 = 0.03;
+/// 이미 점이 있는지 보는 세계 칸(점 칸 --scene-vox 의 배수)과 그 칸이 찼다고 볼 점 수: 같은 곳을 다시 볼 때 위치가 점 칸 한두 개만큼 어긋나도
+/// 새 점으로 세지 않게 점 칸보다 굵게. 점 칸 3 배 칸에 표면 점은 보통 9 개 안팎이라 3 개부터 참
+pub const DUP_RATIO: f64 = 3.0;
 pub const DUP_MIN: u16 = 3;
 /// i16 mm 로 담을 수 있는 거리(기준 자세에서)
 const LIM_MM: f64 = 32000.0;
@@ -82,7 +82,7 @@ pub struct ChunkMap {
     next_id: u32,
     /// 넣은 보관 장면(다시 넣지 않게)
     added: HashSet<u64>,
-    /// 닫은 청크 점이 든 세계 DUP_CELL 칸(키 → 점 수): 찬 칸의 새 점은 건너뜀. 청크 자세가 바뀌면 그 청크 몫을 옮김
+    /// 닫은 청크 점이 든 세계 칸(점 칸 × DUP_RATIO, 키 → 점 수): 찬 칸의 새 점은 건너뜀. 청크 자세가 바뀌면 그 청크 몫을 옮김
     occ: HashMap<u64, u16>,
     /// 이미 점이 있어 건너뛴 새 점 수 · 자세를 고친 뒤 겹쳐 뺀 점 수
     pub n_dup: u64,
@@ -117,6 +117,7 @@ impl ChunkMap {
             self.next_id += 1;
         }
         let vox_mm = self.vox * 1000.0;
+        let cell = DUP_RATIO * self.vox;
         let c = self.chunks.last_mut().unwrap();
         // 닻이 없던 청크에 처음 보관 장면이 들면 그 장면에 묶음(그 장면 자세에서 본 청크 자세)
         if let (None, Some(s)) = (c.seq, seq) {
@@ -136,7 +137,7 @@ impl ChunkMap {
                 continue;
             }
             // 이미 다른 청크 점이 있는 세계 칸은 건너뜀(빈 곳만 채움)
-            if !occ.is_empty() && occ.get(&crate::maps::key(&add(&mv(r, &pc), pwc), DUP_CELL)).is_some_and(|&n| n >= DUP_MIN) {
+            if !occ.is_empty() && occ.get(&crate::maps::key(&add(&mv(r, &pc), pwc), cell)).is_some_and(|&n| n >= DUP_MIN) {
                 dup += 1;
                 continue;
             }
@@ -191,12 +192,12 @@ impl ChunkMap {
 
     /// 쌓던 마지막 청크를 닫고 그 점을 세계 칸에 올림
     fn close_last(&mut self) {
-        let min_obs = self.min_obs;
+        let (min_obs, cell) = (self.min_obs, DUP_RATIO * self.vox);
         if let Some(c) = self.chunks.last_mut()
             && c.acc.is_some()
         {
             c.close(min_obs);
-            occ_add(&mut self.occ, c, 1);
+            occ_add(&mut self.occ, c, 1, cell);
         }
     }
 
@@ -230,12 +231,13 @@ impl ChunkMap {
     fn dedupe(&mut self, moved: &HashSet<u32>) {
         let mut occ: HashMap<u64, u16> = HashMap::with_capacity(self.occ.len());
         let mut dropped = 0u64;
+        let cell = DUP_RATIO * self.vox;
         for c in &mut self.chunks {
             if c.acc.is_some() {
                 continue;
             }
             if moved.contains(&c.id) && !occ.is_empty() {
-                let keep: Vec<bool> = c.pts.iter().map(|q| occ.get(&world_key(c, q)).is_none_or(|&k| k < DUP_MIN)).collect();
+                let keep: Vec<bool> = c.pts.iter().map(|q| occ.get(&world_key(c, q, cell)).is_none_or(|&k| k < DUP_MIN)).collect();
                 let before = c.pts.len();
                 let mut it = keep.iter();
                 c.pts.retain(|_| *it.next().unwrap());
@@ -246,7 +248,7 @@ impl ChunkMap {
                     c.ver += 1;
                 }
             }
-            occ_add(&mut occ, c, 1);
+            occ_add(&mut occ, c, 1, cell);
         }
         self.occ = occ;
         self.n_dedup += dropped;
@@ -290,7 +292,14 @@ impl ChunkMap {
                     b.extend_from_slice(cc);
                 }
                 c.written = c.ver;
-                crate::out::write_owned(&dir.join(format!("{sub_dir}/c{}.bin", c.id)), b);
+                let dst = dir.join(format!("{sub_dir}/c{}.bin", c.id));
+                // 메모리 기억 폴더(실시간): 다 만든 바이트를 바로 서버에 건다. 기록 줄은 물체 사진 JPEG · PNG 압축 · PLY 짜기를 차례로 하는 줄이라
+                // 거기 서면 점 조각이 사진 압축 뒤에서 기다려, 목록은 먼저 나가고 점은 늦게 들어왔다
+                if crate::out::memory_only() {
+                    crate::out::write_direct(&dst, b);
+                } else {
+                    crate::out::write_owned(&dst, b);
+                }
             }
             let n = c.n_points(min_obs);
             total += n;
@@ -316,10 +325,10 @@ pub fn new_run() -> u64 {
 
 const I3: M3 = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
 
-/// 닫은 청크 점을 지금 자세로 세계 DUP_CELL 칸에 올림(d = 1) · 내림(d = −1)
-fn occ_add(occ: &mut HashMap<u64, u16>, c: &Chunk, d: i32) {
+/// 닫은 청크 점을 지금 자세로 세계 칸(cell m)에 올림(d = 1) · 내림(d = −1)
+fn occ_add(occ: &mut HashMap<u64, u16>, c: &Chunk, d: i32, cell: f64) {
     for q in &c.pts {
-        let k = world_key(c, q);
+        let k = world_key(c, q, cell);
         if d > 0 {
             let e = occ.entry(k).or_insert(0);
             *e = e.saturating_add(1);
@@ -332,10 +341,10 @@ fn occ_add(occ: &mut HashMap<u64, u16>, c: &Chunk, d: i32) {
     }
 }
 
-/// 청크 점의 세계 DUP_CELL 칸
-fn world_key(c: &Chunk, q: &[i16; 3]) -> u64 {
+/// 청크 점의 세계 칸(cell m)
+fn world_key(c: &Chunk, q: &[i16; 3], cell: f64) -> u64 {
     let w = add(&mv(&c.r, &[q[0] as f64 * 1e-3, q[1] as f64 * 1e-3, q[2] as f64 * 1e-3]), &c.p);
-    crate::maps::key(&w, DUP_CELL)
+    crate::maps::key(&w, cell)
 }
 
 /// a⁻¹ · b
@@ -403,7 +412,7 @@ mod tests {
         assert_eq!(m.repose(&poses), 1);
         assert!((m.chunks[0].p[0] - 1.0).abs() < 1e-9);
         // 옮긴 뒤 세계 칸도 옮겨짐: 옛 자리(0.1, 0, 1)는 비고 새 자리(1.1, 0, 1)가 참
-        let vk = |x: f64, z: f64| crate::maps::key(&[x, 0.0, z], DUP_CELL);
+        let vk = |x: f64, z: f64| crate::maps::key(&[x, 0.0, z], DUP_RATIO * 0.01);
         assert!(!m.occ.contains_key(&vk(0.1, 1.0)) && m.occ.contains_key(&vk(1.1, 1.0)));
     }
 }

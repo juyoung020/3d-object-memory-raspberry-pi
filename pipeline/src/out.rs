@@ -146,7 +146,8 @@ static SAVING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 pub fn save(dir: &Path) -> usize {
     let _g = SAVING.lock().unwrap();
     let base = norm_path(dir);
-    let files: Vec<_> = sgview::memfs::all().into_iter().filter(|(p, _)| p.starts_with(&base)).collect();
+    // cam.jpg 는 실행 중 카메라 카드용: 저장하면 저장 폴더를 다시 열 때 멈춘 옛 장면이 카드에 뜸
+    let files: Vec<_> = sgview::memfs::all().into_iter().filter(|(p, _)| p.starts_with(&base) && !p.ends_with("cam.jpg")).collect();
     let keep: std::collections::HashSet<std::path::PathBuf> = files.iter().map(|(p, _)| p.clone()).collect();
     for sub in ["scene", "objects"] {
         prune_disk(&dir.join(sub), &keep);

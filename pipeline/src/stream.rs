@@ -8,7 +8,7 @@ use slam::stream::OutFrame;
 /// 읽기 버퍼: 머리·그래프 블록용. 사진은 이보다 커서 버퍼를 거치지 않고 받을 자리에 바로 읽힌다
 const READ_BUF: usize = 1 << 16;
 /// 실시간 위치 추적이 한 번에 처리 루프를 쥐는 최대 시간(카메라 한 장 간격, 30 fps)
-const SERVICE_BUDGET: std::time::Duration = std::time::Duration::from_millis(33);
+pub const SERVICE_BUDGET: std::time::Duration = std::time::Duration::from_millis(33);
 
 /// 그래프 노드: (지도 노드 id, 자세, 위치, 맡아 둠) — OpenCV 카메라 → 세계, 장면 위치와 같은 좌표.
 /// 맡아 둠 = 믿는 지도와 아직 안 이어진 새 지도의 노드(이어지면 같은 id 가 맡아 둠 없이 다시 온다)

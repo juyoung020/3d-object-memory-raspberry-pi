@@ -176,27 +176,60 @@ pub fn name(id: u32, _sure: bool) -> Option<(String, f32)> {
     common::prof::lock(&NAMES, common::prof::W::LockEmbed).as_ref()?.get(&id).cloned() // 기준 없이 가장 닮은 이름을 늘 붙임(사용자 결정 26-11-15)
 }
 #[cfg_attr(not(any(feature = "onnx", feature = "dxrt")), allow(dead_code))]
-/// 벡터 하나를 그 물체에 더함. 돌려줌: 지금까지 사진 벡터의 평균 방향(길이 1, 검색 줄 · 이름 · 구조물 판정이 쓰는 벡터)
-fn put(id: u32, v: Vec<f32>) -> Vec<f32> {
+/// 벡터 하나를 그 물체에 더함(weight: 그 사진의 화소 수 — 크게 · 온전히 본 사진일수록 이름에 크게, 반쯤 본 작은 사진은 작게).
+/// 돌려줌: 지금까지 사진 벡터의 가중 평균 방향(길이 1, 검색 줄 · 이름 · 구조물 판정이 쓰는 벡터)
+fn put(id: u32, v: Vec<f32>, weight: f32) -> Vec<f32> {
     // 이름은 그 물체의 사진 벡터를 모두 더한 평균 방향으로(사진 한 장의 흔들림·어두움에 덜 휘둘림)
     let mean = {
         let mut sums = SUMS.lock().unwrap();
         let s = sums.get_or_insert_with(Default::default).entry(id).or_insert_with(|| vec![0.0; v.len()]);
-        s.iter_mut().zip(&v).for_each(|(a, b)| *a += b);
+        s.iter_mut().zip(&v).for_each(|(a, b)| *a += weight * b);
         *NCOUNT.lock().unwrap().get_or_insert_with(Default::default).entry(id).or_insert(0) += 1;
         let mut m = s.clone();
         normalize(&mut m);
         m
     };
+    publish(id, &mean);
+    mean
+}
+
+/// 물체 병합(maps::Memory::absorb): 흡수된 물체(drop)의 사진 벡터 합을 남는 물체(keep)에 더해 이름 · 구조물 · 평균을 다시 고른다
+/// (반씩 따로 잡혔다가 합쳐진 물체가 양쪽에서 본 사진 모두로 이름을 받음). 남는 물체의 검색 줄 파일은 병합 뒤 다시 계산하는 사진에서 새로 씀
+pub fn merge_ids(keep: u32, drop: u32) {
+    let mean = {
+        let mut g = SUMS.lock().unwrap();
+        let Some(sums) = g.as_mut() else { return };
+        let Some(d) = sums.remove(&drop) else { return };
+        let s = sums.entry(keep).or_insert_with(|| vec![0.0; d.len()]);
+        s.iter_mut().zip(&d).for_each(|(a, b)| *a += b);
+        let mut m = s.clone();
+        normalize(&mut m);
+        m
+    };
+    if let Some(c) = NCOUNT.lock().unwrap().as_mut() {
+        let n = c.remove(&drop).unwrap_or(0);
+        *c.entry(keep).or_insert(0) += n;
+    }
+    if let Some(m) = common::prof::lock(&NAMES, common::prof::W::LockEmbed).as_mut() {
+        m.remove(&drop);
+    }
+    if let Some(m) = common::prof::lock(&STRUCTS, common::prof::W::LockEmbed).as_mut() {
+        m.remove(&drop);
+    }
+    publish(keep, &mean);
+}
+
+/// 평균 방향이 바뀐 물체: 이름 · 구조물 판정을 다시 고르고, 병합이 가져갈 평균 · 바뀐 기록에 남김
+fn publish(id: u32, mean: &[f32]) {
     if let Some((names, vecs)) = VOCAB.get() {
-        if let Some(n) = look_name(names, vecs, &mean) {
+        if let Some(n) = look_name(names, vecs, mean) {
             common::prof::lock(&NAMES, common::prof::W::LockEmbed).get_or_insert_with(Default::default).insert(id, n);
         }
     }
     if let Some((names, vecs)) = STRUCT_VOCAB.get() {
         let mut g = common::prof::lock(&STRUCTS, common::prof::W::LockEmbed);
         let m = g.get_or_insert_with(Default::default);
-        match look_structure(names, vecs, &mean) {
+        match look_structure(names, vecs, mean) {
             Some(s) => m.insert(id, s),
             None => m.remove(&id),
         };
@@ -204,12 +237,10 @@ fn put(id: u32, v: Vec<f32>) -> Vec<f32> {
     // 병합도 같은 평균 방향을 본다(한 장의 흔들림에 덜 휘둘림)
     let mut g = common::prof::lock(&MEANS, common::prof::W::LockEmbed);
     let (means, log) = g.get_or_insert_with(Default::default);
-    means.insert(id, mean.as_slice().into());
+    means.insert(id, mean.into());
     let s = GEN.load(std::sync::atomic::Ordering::Acquire) + 1; // 리셋해도 이어 감(기억이 가진 순번이 거꾸로 가지 않게)
     log.push((s, id));
     GEN.store(s, std::sync::atomic::Ordering::Release);
-    drop(g);
-    mean
 }
 
 /// 리셋: 물체 id 가 처음부터 다시 쓰이므로 id 별 이름·벡터 합을 비운다
@@ -261,8 +292,8 @@ mod worker {
     /// 루프는 묶음이 DET_LAG 회차 넘게 밀릴 때만 기다린다(사진 벡터 계산이 장면 처리와 겹쳐 돎)
     #[derive(Default)]
     struct Det {
-        /// 끝난 벡터: (차례, 물체, 파일, 벡터)
-        staged: Vec<(u64, u32, PathBuf, Vec<f32>)>,
+        /// 끝난 벡터: (차례, 물체, 파일, 벡터, 가중치)
+        staged: Vec<(u64, u32, PathBuf, Vec<f32>, f32)>,
         /// 맡겼고 아직 반영 · 건너뜀을 정하지 않은 사진: (차례, 회차, 물체)
         log: Vec<(u64, u64, u32)>,
         /// 건너뛸 차례(줄이 아직 시작 전이면 계산하지 않음)
@@ -478,11 +509,11 @@ mod worker {
                 let mut g = DETS.lock().unwrap();
                 let d = g.get_or_insert_with(Default::default);
                 if !d.cancel.contains(&f.job.n) {
-                    d.staged.push((f.job.n, f.job.id, f.job.path, v));
+                    d.staged.push((f.job.n, f.job.id, f.job.path, v, (f.job.w * f.job.h) as f32));
                 }
                 DET_CV.notify_all();
             } else {
-                apply(f.job.id, &f.job.path, v);
+                apply(f.job.id, &f.job.path, v, (f.job.w * f.job.h) as f32);
             }
             self.st.n += 1;
             self.st.pre += f.pre;
@@ -492,9 +523,9 @@ mod worker {
         }
     }
 
-    /// 벡터 하나를 물체에 반영: 검색 줄(벡터 파일) = 이 물체를 본 각도 모두의 평균 방향(길이 1)
-    fn apply(id: u32, path: &Path, v: Vec<f32>) {
-        let mean = put(id, v);
+    /// 벡터 하나를 물체에 반영: 검색 줄(벡터 파일) = 이 물체를 본 각도 모두의 사진 크기 가중 평균 방향(길이 1). weight: 사진 화소 수
+    fn apply(id: u32, path: &Path, v: Vec<f32>, weight: f32) {
+        let mean = put(id, v, weight);
         let bytes: Vec<u8> = mean.iter().flat_map(|x| x.to_le_bytes()).collect();
         common::prof::copy(common::prof::C::EmbedBytes, bytes.len());
         if crate::out::memory_only() {
@@ -674,8 +705,8 @@ mod worker {
         }
         drop(g);
         v.sort_by_key(|x| x.0);
-        for (_, id, path, e) in v {
-            apply(id, &path, e);
+        for (_, id, path, e, wt) in v {
+            apply(id, &path, e, wt);
         }
     }
 

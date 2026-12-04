@@ -103,9 +103,9 @@ fn args(v: &common::cli::Argv) -> Args {
         save_every: get("--save-every").map_or(0.0, |s| s.parse().unwrap()),
         serve_exit: v.flag("--serve-exit"),
         no_drop: v.flag("--no-drop"),
-        scene_vox: get("--scene-vox").map_or(0.01, |s| s.parse().unwrap()),
+        scene_vox: get("--scene-vox").map_or(0.04, |s| s.parse().unwrap()),
         max_depth: get("--max-depth").map_or(4.0, |s| s.parse().unwrap()),
-        scene_step: get("--scene-step").map_or(2, |s| s.parse().unwrap()),
+        scene_step: get("--scene-step").map_or(8, |s| s.parse().unwrap()),
         pts_depth: get("--pts-depth").map_or(4.0, |s| s.parse().unwrap()),
         pts_obs: get("--pts-obs").map_or(1, |s| s.parse().unwrap()),
         // --slam "<slam_bridge 인자>": 위치 프로그램을 이 프로세스 안에서 돌려 장면을 메모리로 받음(스트림 입력과 같은 경로, 이름만 "--slam")
@@ -119,6 +119,18 @@ fn args(v: &common::cli::Argv) -> Args {
         pool: get("--pool").map_or(3, |s| s.parse().unwrap()),
     }
 }
+
+/// 깊이 경계 화소(flying pixel): 위 · 아래 · 왼 · 오른쪽 FLY_PX 화소 깊이와 FLY_REL × z + FLY_ABS 넘게 다르면 앞 물체와 뒤 배경이 섞인 화소.
+/// 그 깊이로 만든 점은 시선을 따라 물체 뒤로 꼬리처럼 퍼진다(마스크 침식 뒤 안쪽에 남은 깊이 끊김 포함). 깊이가 없는 이웃은 보지 않음
+fn flying(depth: &Depth, w: usize, h: usize, u: usize, v: usize, z: f64) -> bool {
+    let th = FLY_REL * z + FLY_ABS;
+    [(u.wrapping_sub(FLY_PX), v), (u + FLY_PX, v), (u, v.wrapping_sub(FLY_PX)), (u, v + FLY_PX)]
+        .iter()
+        .any(|&(x, y)| x < w && y < h && { let d = depth.at(y * w + x) as f64; d > 0.0 && (d - z).abs() > th })
+}
+const FLY_PX: usize = 2;
+const FLY_REL: f64 = 0.03;
+const FLY_ABS: f64 = 0.02;
 
 /// 마스크 침식(정사각 k×k): 가장자리 깊이 번짐 제거
 #[cfg(test)]
@@ -195,7 +207,7 @@ fn is_wall(p: &[(V3, [u8; 3])]) -> bool {
     sd[0] * 2.0 < 0.08 && sd[1] * 4.0 > 0.8 && v[2][0].abs() < 0.35
 }
 
-/// 물체가 아닌 조각(이름을 붙여도 틀리는 검출): 바닥·천장 면(넓고 평평한 수평 면이 바닥 근처 또는 2 m 위),
+/// 물체가 아닌 조각(이름을 붙여도 틀리는 검출): 바닥·천장 면(넓고 평평한 수평 면이 바닥 근처 또는 2 m 위), 공중의 얇은 수평 면(크기 상관없이),
 /// 선처럼 가는 조각(책상 모서리 · 문틀: 한 축만 길고 나머지 두 축이 3 cm 안), 아주 작은 조각(가장 긴 축 6 cm 안),
 /// 화면 가장자리 셋 이상에 잘린 마스크(장면 대부분을 덮는 배경 조각). 그러면 Some(까닭)
 fn fragment(p: &[(V3, [u8; 3])], floor_z: f64, cam_z: f64, border_sides: usize) -> Option<&'static str> {
@@ -227,8 +239,8 @@ fn fragment(p: &[(V3, [u8; 3])], floor_z: f64, cam_z: f64, border_sides: usize) 
     if flat && horizontal && (m[2] < floor_z + 0.15 || m[2] > floor_z + 2.0) {
         return Some("floor/ceiling");
     }
-    // 천장 조각: 카메라보다 30 cm 넘게 위의 평평한 수평 면(넓이 50 cm 넘음)
-    if span[0] < 0.05 && span[1] > 0.5 && horizontal && m[2] > cam_z + 0.3 {
+    // 공중의 평면은 물체가 아님: 카메라보다 30 cm 넘게 위(또는 바닥에서 2 m 넘게 위)의 얇고 수평에 가까운 면(천장 · 천장 조명 판 · 환풍구), 크기 상관없이
+    if span[0] < 0.05 && v[2][0].abs() > 0.8 && (m[2] > cam_z + 0.3 || m[2] > floor_z + 2.0) {
         return Some("ceiling");
     }
     None
@@ -348,7 +360,7 @@ fn up_normal(depth: &Depth, w: usize, h: usize, k: [f64; 4], r: &M3, floor_only:
 
 /// 기본 모델: ObjectSAM 분할(물체만, 이름 없음) + SigLIP2 사진 벡터 + 실내 이름 표(vocab/indoor.voc).
 /// 모델 폴더 = common::models::dir(). `--embed off` · `--vocab off` 로 끔.
-/// 분할은 클래스 없는 ObjectSAM 만(클래스를 내는 모델은 seg::seg_post 가 멈춤).
+/// `--seg` 에 YOLO 분할 모델(파일 이름에 yolo, COCO 80 종)을 주면 물체 이름은 검출 클래스로 붙는다.
 mod models {
     use std::path::PathBuf;
     fn dir() -> PathBuf {
@@ -392,7 +404,13 @@ mod models {
     }
 }
 
+/// 보이는 이름: 분할이 이름을 붙였으면(COCO 모델) 그 이름 그대로(None), 아니면 사진 벡터로 고른 실내 낱말
+fn shown_name(o: &maps::Obj) -> Option<(String, f32)> {
+    if o.name != "object" { None } else { embed::name(o.id, false) }
+}
+
 fn make_seg(path: &str) -> Box<dyn seg::Segmenter + Send> {
+    seg::COCO_MODEL.store(path.to_lowercase().contains("yolo"), std::sync::atomic::Ordering::Relaxed);
     #[cfg(feature = "dxrt")]
     if path.ends_with(".dxnn") {
         return Box::new(seg::DxSeg::new(path));
@@ -660,6 +678,7 @@ struct Driver {
     drop_late: bool,
     k0: [f64; 4],
     pose_out: Option<PathBuf>,
+    cam_t: Instant, // 마지막으로 카메라 화면(cam.jpg)을 건 때
     n: usize,
     n_corr: u32,
     n_seg: usize,
@@ -699,6 +718,7 @@ impl Driver {
             lag_on,
             drop_late: !a.no_drop,
             pose_out: (a.live > 0.0).then(|| a.out.join("pose.json")),
+            cam_t: Instant::now(),
             n: 0,
             n_corr: 0,
             n_seg: 0,
@@ -894,7 +914,13 @@ impl Driver {
     /// 실시간이면 늘 받되 자리를 기다리던 분할 장면은 새 장면이 이긴다(가장 새로 추적된 장면을 올림). 돌려줌: 받은 장면이 있었는지
     fn pull(&mut self, a: &Args) -> bool {
         let mut got = false;
+        // 받기도 위치 추적을 그 자리에서 돌린다(try_next): 위치 추적이 밀려 늦은 장면이 버려지는 동안은 줄이 차지 않아
+        // 따라잡을 때까지 1.1–1.7 초 루프를 쥐고 있었다(HTTP · 물체 기억 멈춤). service() 와 같은 시간 제한으로 루프에 돌려줌
+        let t0 = Instant::now();
         loop {
+            if got && t0.elapsed() >= stream::SERVICE_BUDGET {
+                return got;
+            }
             let waiting = self.q.iter().any(|f| matches!(f.1, FlSt::Wait));
             if (!self.drop_late && waiting) || self.q.len() >= self.jobs + if self.drop_late { 4 } else { 2 } {
                 return got;
@@ -959,6 +985,11 @@ impl Driver {
         // 실시간: 받은 장면의 카메라 위치를 분할 · 지도 일을 기다리지 않고 바로 뷰어로(건너뛰는 장면도)
         if let Some(pp) = &self.pose_out {
             early_pose(pp, &sf);
+            // 뷰어 카메라 카드: 받은 컬러를 CAM_EVERY 초마다 절반 크기 JPEG 로 메모리에 건다
+            if sgview::memfs::enabled() && self.cam_t.elapsed().as_secs_f64() >= CAM_EVERY && sf.rgb.len() >= sf.w * sf.h * 3 {
+                self.cam_t = Instant::now();
+                sgview::memfs::publish_quiet(&pp.with_file_name("cam.jpg"), std::sync::Arc::new(cam_jpg(&sf.rgb, sf.w, sf.h)));
+            }
         }
         // 지도 보정이 바뀐 장면(루프 클로저): 이후 장면은 새 보정으로 오고, 지난 장면은 그래프 블록의 노드 위치로 다시 쌓는다
         self.n_corr += (sf.flags & stream::MAP_CORRECTED != 0) as u32;
@@ -1147,16 +1178,23 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
     let mut grid = Grid::new(0.05);
     // 점 지도는 점 줄이(스트림은 밀리면 건너뛰고, TUM 입력·--no-drop 은 기다려 결과가 늘 같게)
     let mut pw = Some(PtsWorker::new(std::sync::Arc::new(a.clone()), seq.k, a.stream.is_none() || a.no_drop)); // --no-drop: 스트림도 기다림
-    let mut mem = Memory::new(0.012, 0.04);
+    let mut mem = Memory::new(OBJ_VOX, 0.04);
     let mut view = ViewWorker::new(a.out.clone(), a.live > 0.0, io.waker()); // 방 · 엣지 · view.json(방 번호를 실행 내내 잇는다)
     let mut traj: Vec<(f64, [f64; 3])> = vec![];
     let mut hist_h: Vec<f64> = vec![];
     let mut z0: Option<f64> = None;
+    let mut alt: std::collections::VecDeque<(f64, f64)> = Default::default(); // 바닥 높이계: (시각, 지도 위 카메라 높이 − 잰 카메라 높이)
+    let (mut alt_off, mut alt_t) = (0.0f64, f64::NAN); // 지금 쓰는 높이 고침과 그 시각(ALT_RATE 로 천천히 따라감)
+    let mut alt_p: Option<V3> = None; // 직전 장면 위치(위치 추적이 한 번에 튀었나)
+    let mut h_hold: Option<f64> = None; // 바닥 높이 원점을 다시 정하는 동안 쓰는 카메라 높이(수평 맞춤 직전 값)
     let mut clock = Clock::default();
     let mut nkf: u32 = 0;
     let mut cam_json = json!(null);
     let mut last_view = Instant::now();
     let (view_gap, scene_gap) = if out::memory_only() { (0.0, 0.0) } else { (0.4, 1.0) };
+    // 점 지도 쓰기: 메모리 기억 폴더(실시간)는 장면마다(쓰기 일은 점 줄에서 그 장면 점을 넣은 바로 뒤에 돈다 → 카메라 장면마다 지도에).
+    // 디스크 기록은 점 줄이 한가할 때, 밀려 있어도 이만큼 지나면 쓴다
+    let scene_max = if out::memory_only() { 0.0 } else { 2.0 };
     let mut last_scene = Instant::now();
     let mut last_merge = 0u32;
     let mut scene_json = json!(null);
@@ -1190,12 +1228,15 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
     let mut grav_obs: Vec<V3> = vec![];
     // 바닥으로 기울기 고침(장면마다): 위치 그래프의 좌표가 지도 조각마다 기울어 있어도(새 지도 · 임시 위치 · 루프 클로저) 바닥이 수평이 되게
     let mut tilt_c: M3 = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    let mut big_tilt: Vec<V3> = vec![]; // 25° 넘게 기운 바닥 법선(합의되면 한 번에 고침)
+    let mut big_t = f64::NEG_INFINITY; // 마지막으로 25° 넘게 기운 바닥을 잰 시각
     // 스트림: RTAB-Map 지도의 z 는 첫 장면 카메라 몸체의 위(IMU 없음)라 처음 든 각도만큼 기울 수 있다 → 바닥 합의로 한 번 바로 세운다
     let mut leveled = a.stream.is_none();
     // 실시간 스트림: 위치는 받는 스레드가 바로 냄(early_pose)
     let early_pose_on = a.stream.is_some() && a.live > 0.0;
     // 실시간: 첫 장면 카메라가 똑바로 서 있다고 보고(위 = 첫 장면 카메라의 −y) 처음부터 수평으로 보여 주고, 바닥 합의가 나오면 한 번 고쳐 다시 쌓는다
     let (mut upright, mut refine) = (a.stream.is_some() && a.live > 0.0, false);
+    let mut level_rejected = false; // 바닥 합의를 버렸다는 알림을 한 번만
     let mut force_rb = false; // 수평 버튼: 기다리지 않고 바로 다시 쌓기
     let mut stream_fix: M3 = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]; // 스트림 위치에 곱할 수평 맞춤 회전
     let mut stream_held = 0u32; // 맡아 둘 장면으로 받은 수
@@ -1251,7 +1292,8 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
             if rb_t0.is_nan() && w > 0 {
                 rb_t0 = t;
             }
-            if let Some(job) = rb_job.take_if(|j| if det_rb { w > 0 && t >= rb_due } else { j.is_finished() }) {
+            // 바닥 높이 원점을 다시 정하는 동안(수평 맞춤 직후)은 갈아 끼우지 않음: 원점이 정해지면 다시 쌓은 것으로
+            if let Some(job) = rb_job.take_if(|j| z0.is_some() && if det_rb { w > 0 && t >= rb_due } else { j.is_finished() }) {
                 let mut rb = job.join();
                 let newer = newer_than(&kfs, &stream_fix, z0.unwrap_or(0.0), rb.last_seq);
                 if newer.len() > CATCH_UP_MAX {
@@ -1286,9 +1328,10 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
             }
             clock.add(P::Install, c_in);
             let c_rs = Instant::now();
-            if rb_job.is_none() && !behind && kfs.dirty && a.rebuild_every > 0.0 && (force_rb || if det_rb { t - rb_t0 >= a.rebuild_every } else { last_rebuild.elapsed().as_secs_f64() >= a.rebuild_every }) {
+            if rb_job.is_none() && !behind && kfs.dirty && z0.is_some() && a.rebuild_every > 0.0 && (force_rb || if det_rb { t - rb_t0 >= a.rebuild_every } else { last_rebuild.elapsed().as_secs_f64() >= a.rebuild_every }) {
                 force_rb = false;
                 UPS.lock().unwrap().retain(|s, _| kfs.kfs().iter().any(|k| k.seq == *s));
+                FLOORS.lock().unwrap().retain(|s, _| kfs.kfs().iter().any(|k| k.seq == *s));
                 let snap = snapshot(&kfs, &stream_fix, z0.unwrap_or(0.0));
                 // 점 지도는 다시 쌓기를 기다리지 않고 지금 바로 청크 자세만 고침(점유 격자 · 물체만 작업 스레드가 다시 쌓음)
                 if let Some(p) = pw.as_mut() {
@@ -1348,6 +1391,12 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
                 let tilt = delta[2][2].clamp(-1.0, 1.0).acos().to_degrees();
                 stream_fix = fix;
                 leveled = true;
+                UPS.lock().unwrap().clear(); // 장면별 '위'는 옛 좌표의 위
+                FLOORS.lock().unwrap().clear();
+                (alt_off, alt_t, alt_p) = (0.0, f64::NAN, None);
+                alt.clear();
+                tilt_c = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+                big_tilt.clear();
                 z0 = Some(mv(&stream_fix, &raw.1)[2] - cam_height(&hist_h)); // 바닥 높이 원점도 새 좌표로
                 kfs.dirty = true;
                 force_rb = true;
@@ -1386,9 +1435,15 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
                         let up = mean(&inl);
                         let fix = rot_between(&up, &[0.0, 0.0, 1.0]);
                         let tilt = up[2].clamp(-1.0, 1.0).acos().to_degrees();
-                        if refine && tilt > 70.0 {
-                            // 첫 장면이 똑바르다는 가정과 70° 넘게 다르면 믿지 않음(세계를 뒤집지 않음, 천장은 floor_only 로 이미 빠짐 · 녹화 첫 장면은 46° 숙여 있기도 함): 모은 것을 버리고 계속
-                            common::info!("수평 맞춤: 바닥 합의가 처음 가정과 {tilt:.1}° 달라 버림");
+                        // 실시간 카메라는 시작 장면을 수평으로 든다: 바닥 합의는 작은 기울기만 고침(책상 위 물건들이 만든 비스듬한 면을 바닥으로 잡지 않게).
+                        // 녹화 재생은 첫 장면이 46° 숙여 있기도 해서 70° 까지
+                        let max_tilt = if a.slam.as_ref().is_some_and(|s| s.camera()) { LIVE_LEVEL_MAX_DEG } else { 70.0 };
+                        if refine && tilt > max_tilt {
+                            // 첫 장면이 똑바르다는 가정과 크게 다르면 믿지 않음(세계를 뒤집지 않음, 천장은 floor_only 로 이미 빠짐): 모은 것을 버리고 계속
+                            if !level_rejected {
+                                common::info!("수평 맞춤: 바닥 합의가 처음 가정과 {tilt:.1}° 달라 버림(이후 같은 알림 생략)");
+                                level_rejected = true;
+                            }
                             grav_obs.clear();
                             break 'lv;
                         }
@@ -1398,8 +1453,17 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
                                 (e.1, e.2) = (mv(&fix, &e.1), mm(&fix, &e.2));
                             }
                             // 바닥 높이는 기울어진 채 잰 값이라 버리고, 이 장면에서 새 좌표로 다시 잰다(바닥 = z 0)
+                            h_hold = Some(cam_height(&hist_h));
                             hist_h.clear();
                             z0 = None;
+                            // 장면별로 바닥에 맞춰 둔 '위'는 기울어진 처음 가정 좌표의 위라 버림(남기면 다시 쌓을 때 그 장면들을 다시 기울여
+                            // 처음 구간의 책상 · 모니터가 0.7 ~ 0.9 m 떠 카메라가 그 사이를 지나감)
+                            UPS.lock().unwrap().clear();
+                            FLOORS.lock().unwrap().clear();
+                            (alt_off, alt_t, alt_p) = (0.0, f64::NAN, None);
+                            alt.clear();
+                            tilt_c = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]; // 바닥 기울기 고침도 옛 좌표 몫
+                            big_tilt.clear();
                             (kfs.dirty, force_rb) = (true, true);
                         }
                         r = mm(&fix, &r);
@@ -1427,6 +1491,28 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
                             let step = rot_between(&n, &half);
                             tilt_c = orthonormal(&mm(&step, &tilt_c)); // 곱이 쌓여도 회전으로 남게
                             r = mm(&step, &r);
+                            big_tilt.clear();
+                        } else {
+                            // 25° 넘게 기운 바닥: 위치 추적이 놓친 뒤 새 지도 조각이 통째로 기운 경우(빈 녹화 구간 뒤 31 ~ 45°).
+                            // 한 장으로는 믿지 않고, 바닥 법선 BIG_TILT_N 개가 10° 안에서 60 % 넘게 모이면 그 평균으로 한 번에 맞춤
+                            big_tilt.push(n);
+                            big_t = t;
+                            if big_tilt.len() >= BIG_TILT_N {
+                                let s = big_tilt.iter().fold([0.0; 3], |a, b| add(&a, b));
+                                let m0 = { let l = norm(&s).max(1e-9); s.map(|x| x / l) };
+                                let inl: Vec<V3> = big_tilt.iter().copied().filter(|q| dot(q, &m0) > 10f64.to_radians().cos()).collect();
+                                if inl.len() * 10 >= big_tilt.len() * 6 {
+                                    let s = inl.iter().fold([0.0; 3], |a, b| add(&a, b));
+                                    let m = { let l = norm(&s).max(1e-9); s.map(|x| x / l) };
+                                    let step = rot_between(&m, &[0.0, 0.0, 1.0]);
+                                    tilt_c = orthonormal(&mm(&step, &tilt_c));
+                                    r = mm(&step, &r);
+                                    common::info!("기울기 고침: 지도가 {:.0}° 기울어 있어 바닥 합의({} / {} 장)로 맞춤", m[2].clamp(-1.0, 1.0).acos().to_degrees(), inl.len(), big_tilt.len());
+                                    big_tilt.clear();
+                                } else if big_tilt.len() > 3 * BIG_TILT_N {
+                                    big_tilt.drain(..BIG_TILT_N);
+                                }
+                            }
                         }
                     }
                 }
@@ -1440,6 +1526,7 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
                 (z > 0.2 && z < MAX_DEPTH_M).then(|| [(u as f64 - cx) / fx * z, (v as f64 - cy) / fy * z, z])
             };
             let mut below = vec![];
+            let mut floor_seen = false;
             let up_c = [r[2][0], r[2][1], r[2][2]]; // 세계 z 를 카메라 좌표로(Rᵀ·ẑ)
             for v in (h / 2..h).step_by(16) {
                 for u in (8..w).step_by(16) {
@@ -1449,20 +1536,67 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
                 }
             }
             if below.len() > 50 {
-                let k95 = (below.len() as f64 * 0.95) as usize;
-                let ch = *below.select_nth_unstable_by(k95, |x, y| x.partial_cmp(y).unwrap()).1; // 정렬 대신 선택(같은 값)
+                // 바닥 = 점이 FLOOR_MIN_FRAC 넘게 모인 높이 칸(4 cm) 중 가장 낮은 것. 먼 깊이 잡음처럼 드문 점은 칸을 못 채워 끌려가지 않음
+                let mut bins = [0usize; 64];
+                for &b in &below {
+                    if (0.3..2.86).contains(&b) {
+                        bins[((b - 0.3) / 0.04) as usize] += 1;
+                    }
+                }
+                let need = ((below.len() as f64 * FLOOR_MIN_FRAC) as usize).max(10);
+                let ch = (1..63).rev().find(|&i| bins[i - 1] + bins[i] + bins[i + 1] >= need).map_or(0.0, |i| 0.3 + (i as f64 + 0.5) * 0.04);
                 if (0.5..2.5).contains(&ch) && !no_map {
                     hist_h.push(ch);
+                    floor_seen = true;
                 }
             }
             let h_now = cam_height(&hist_h);
-            let z0v = if leveled { *z0.get_or_insert(p[2] - h_now) } else { p[2] - h_now };
+            // 바닥 높이 원점: 수평이 정해진 뒤 카메라 높이 표본이 Z0_SAMPLES 장 모이면 그 중앙값으로 한 번 정하고 지도를 다시 쌓음.
+            // 한 장면 값은 화면 아래쪽에 책상이 보였나 바닥이 보였나로 0.5 ~ 2.2 m 오간다. 정하기 전에는 수평 맞춤 직전 높이(처음에는 지금 값)
+            if leveled && z0.is_none() && hist_h.len() >= Z0_SAMPLES {
+                z0 = Some(p[2] - h_now);
+                h_hold = None;
+                (kfs.dirty, force_rb) = (true, true);
+                common::info!("바닥 높이 정함: 카메라가 바닥 위 {h_now:.2} m({Z0_SAMPLES} 장 중앙값)");
+            }
+            // 바닥 높이계: 위치 추적의 높이는 놓쳤다 다시 시작할 때마다 어긋나 쌓인다. 바닥이 보인 장면마다 (지도 위 높이 − 잰 높이)를 모아
+            // 최근 ALT_WIN_S 초 중앙값만큼 높이를 내림(다시 쌓을 때는 장면마다 그 시각 주변 값으로, snapshot)
+            // 위치 추적이 한 번에 ALT_JUMP_M 넘게 옮겨지면(지도 이어 붙임 · 루프 클로저) 카메라는 그대로이고 지도 위 높이만 바뀐 것:
+            // 어긋남(지도 위 높이 − 잰 높이)도 같은 만큼 옮김(보이는 높이가 이어지고, 아래 문턱도 그 값 기준)
+            if let Some(q) = alt_p.filter(|q| norm(&sub(&p, q)) > ALT_JUMP_M) {
+                let dz = p[2] - q[2];
+                alt_off += dz;
+                alt.iter_mut().for_each(|a| a.1 += dz);
+            }
+            alt_p = Some(p);
+            // 잰 값이 지금 고침과 ALT_GATE_M 넘게 다르면 버림: 화면 아래가 책상 · 의자로 덮이면 책상 윗면(바닥 위 약 0.75 m)을 바닥으로 잼.
+            // 원점(z0)을 15 장 중앙값으로 막 정했을 때 고침은 0 이라 처음부터 같은 문턱
+            let alt_ok = floor_seen && z0.is_some_and(|z| (p[2] - z - h_now - alt_off).abs() <= ALT_GATE_M);
+            if let (Some(z), true) = (z0, alt_ok) {
+                alt.push_back((t, p[2] - z - h_now));
+            }
+            while alt.front().is_some_and(|a| t - a.0 > ALT_WIN_S) && alt.len() > 1 {
+                alt.pop_front();
+            }
+            // 보이는 위치가 한 번에 뛰지 않게 고침은 초당 ALT_RATE m 까지만 바꿈(다시 쌓을 때는 장면마다 바로 그 값)
+            if z0.is_some() && !alt.is_empty() {
+                let target = median(alt.iter().map(|a| a.1));
+                let step = if alt_t.is_nan() { f64::INFINITY } else { ALT_RATE * (t - alt_t).clamp(0.0, 1.0) };
+                alt_off += (target - alt_off).clamp(-step, step);
+                alt_t = t;
+            }
+            let z0v = z0.map_or(p[2] - h_hold.unwrap_or(h_now), |z| z + alt_off);
             // 실시간 스트림: 받는 스레드가 다음 장면부터 이 회전 · 원점으로 위치를 바로 냄(이 장면은 아직 아무도 안 냈으면 아래에서)
             let pose_first = early_pose_on && POSE_FIX.lock().unwrap().replace((stream_fix, z0v)).is_none();
             let pwc = [p[0], p[1], p[2] - z0v];
             let floor_z = pwc[2] - h_now;
-            // 위치가 확인된 장면만 지도·물체에 넣는다(실패해 예측 위치뿐인 장면은 지도를 어긋나게 함)
-            let map_ok = leveled && !no_map;
+            // 위치가 확인된 장면만 지도·물체에 넣는다(실패해 예측 위치뿐인 장면은 지도를 어긋나게 함).
+            // 위를 보는 장면(수평 맞춘 지도에서 카메라 시선이 수평보다 LOOK_UP_DEG 넘게 위 = 천장을 보는 중)도 넣지 않는다: 점 · 물체 · 보관 모두 빼고 위치만
+            let looking_up = r[2][2] > LOOK_UP_DEG.to_radians().sin();
+            // 바닥이 25° 넘게 기울어 보이는 동안(합의를 기다리는 중, 마지막으로 잰 지 1 초 안)은 지도 · 보관에 넣지 않음:
+            // 기운 채 넣은 장면은 고친 뒤에도 남아 바닥 아래로 비탈을 만든다
+            let tilt_wait = !big_tilt.is_empty() && t - big_t < 1.0;
+            let map_ok = leveled && !no_map && !looking_up && !tilt_wait;
             let (c3, c4) = map_frame(a, seq.k, t, &r, &pwc, floor_z, &depth, &rgb, w, h, &dets, map_ok, &mut grid, &mut mem, &mut traj, &mut map_traj);
             clock.part[P::Vo as usize] += (c2 - c_vo).as_secs_f64();
             clock.part[P::Map as usize] += (c3 - c2).as_secs_f64();
@@ -1475,11 +1609,18 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
             // 보관 장면에 이때 고친 카메라 자세의 위(카메라 좌표)를 붙여 둠: 다시 쌓을 때 노드가 움직여도 같은 기울기 고침을 다시 함
             if let Some(kf) = &keep {
                 UPS.lock().unwrap().insert(kf.seq, [r[2][0], r[2][1], r[2][2]]); // Rᵀ·ẑ
+                if alt_ok {
+                    FLOORS.lock().unwrap().insert(kf.seq, h_now);
+                }
             }
             if let (Some(p), true) = (pw.as_mut(), map_ok) {
                 // 깊이·사진은 이 뒤 본 스레드가 쓰지 않으므로 복사 없이 넘김
                 let rgb_pts = std::mem::take(&mut *rgb);
                 p.frame(nkf, r, pwc, std::mem::take(&mut *depth), rgb_pts, w, h, keep, behind);
+            } else if let (Some(p), true) = (pw.as_mut(), looking_up && leveled && !no_map) {
+                // 위를 보는 장면: 지도에는 안 넣고 천장 높이 찾기에만(천장 면은 위를 볼 때 가장 잘 보임 → 정한 높이 위 점은 모든 장면에서 잘림)
+                let rgb_pts = std::mem::take(&mut *rgb);
+                p.ceil(r, pwc, std::mem::take(&mut *depth), rgb_pts, w, h);
             } else if let Some(kf) = keep {
                 kf.fill(&rgb, &depth);
             }
@@ -1495,7 +1636,7 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
             // 메모리 기억 폴더(--serve): 받은 장면마다 바로 뷰어에(view 판은 뷰 스레드가 짜고 밀리면 마지막 것만, 점 노드는 점 작업 스레드가 한가할 때마다). 디스크 기록이면 0.4 · 1 초 간격
             let write_now = write_late || if a.live > 0.0 { last_view.elapsed().as_secs_f64() >= view_gap || nkf == 1 } else { nkf % (if behind { 15 } else { 5 }) == 0 || nkf == 1 };
             // 3D 점 지도: 실시간은 1 초마다(전에는 장면 번호가 기록 시점과 우연히 맞을 때만 나가 몇 초씩 비었다), 아니면 장면 수로
-            let scene_now = write_now && (scene_late || if a.live > 0.0 { last_scene.elapsed().as_secs_f64() >= scene_gap && pw.as_ref().is_none_or(|p| p.idle()) } else { nkf % 50 == 0 || nkf % a.scene_every == 1 || a.scene_every == 1 });
+            let scene_now = write_now && (scene_late || if a.live > 0.0 { let e = last_scene.elapsed().as_secs_f64(); (e >= scene_gap && pw.as_ref().is_none_or(|p| p.idle())) || e >= scene_max } else { nkf % 50 == 0 || nkf % a.scene_every == 1 || a.scene_every == 1 });
             // 갈아 끼우기 일을 한 장면이면 정기 기록을 다음 장면으로
             let write_now = if busy && write_now {
                 (write_due, scene_due) = (true, scene_now);
@@ -1546,7 +1687,7 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
                 clock.add(if merge { P::Merge } else { P::View }, c_v);
                 let c_p = Instant::now();
                 if !view_late && !view_due && std::mem::take(&mut prune_objs) {
-                    prune_object_files(&a.out, &mem);
+                    prune_object_files(&a.out, &mem, false);
                 }
                 clock.add(P::Prune, c_p);
             }
@@ -1653,10 +1794,11 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
         embed::drain();
         write_view(&a.out, &grid, &mut mem, &mut view, &traj, t_end, last_pose, &cam_json, &scene_json, true, usize::MAX);
     }
-    if n_rebuild > 0 {
-        prune_object_files(&a.out, &mem);
-    }
+    // 지우기는 마지막 판을 내보낸 뒤: 앞 판을 그리는 페이지가 그 판의 사진을 받을 수 있게
     view.flush();
+    if n_rebuild > 0 {
+        prune_object_files(&a.out, &mem, true);
+    }
     out::flush_writer();
     if std::env::var("ONDEVICE_NAME_DEBUG").is_ok() {
         for o in mem.objs.iter().filter(|o| o.state != "gone") {
@@ -1674,7 +1816,7 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
     // 물체 이름별 수: 화면에 쓰는 이름(사진으로 붙인 이름, 없으면 분할 이름 object)
     let mut by: std::collections::BTreeMap<String, u32> = Default::default();
     for o in &mem.objs {
-        let n = embed::name(o.id, o.name != "object").map_or_else(|| o.name.clone(), |l| l.0);
+        let n = shown_name(o).map_or_else(|| o.name.clone(), |l| l.0);
         if embed::structure(o.id) != Some("ceiling") {
             *by.entry(n).or_default() += 1;
         }
@@ -1800,6 +1942,26 @@ static POSE_LAST: std::sync::Mutex<Option<(serde_json::Value, [f64; 3])>> = std:
 
 /// 받은 장면의 카메라 위치를 pose.json 으로 바로(분할 · 점 지도 · 물체 일을 기다리지 않음, 기록 스레드 줄도 거치지 않음).
 /// 본 스레드가 쓰던 값과 같은 식: 위치 = 수평 회전 · 받은 위치 − 바닥 높이 원점, 방향 = 수평 회전 · 받은 회전
+/// 뷰어 카메라 카드를 거는 최소 간격(초): 15 Hz 장면을 빠짐없이(장면 간격 66 ms 보다 짧게)
+const CAM_EVERY: f64 = 0.05;
+
+/// 컬러(RGB) w×h 를 2×2 평균으로 절반 크기 JPEG(품질 70)로
+fn cam_jpg(rgb: &[u8], w: usize, h: usize) -> Vec<u8> {
+    let (w2, h2) = (w / 2, h / 2);
+    let mut px = vec![0u8; w2 * h2 * 3];
+    for y in 0..h2 {
+        for x in 0..w2 {
+            for c in 0..3 {
+                let at = |yy: usize, xx: usize| rgb[(yy * w + xx) * 3 + c] as u16;
+                px[(y * w2 + x) * 3 + c] = ((at(2 * y, 2 * x) + at(2 * y, 2 * x + 1) + at(2 * y + 1, 2 * x) + at(2 * y + 1, 2 * x + 1) + 2) / 4) as u8;
+            }
+        }
+    }
+    let mut b = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut b, 70).encode(&px, w2 as u32, h2 as u32, image::ExtendedColorType::Rgb8).unwrap();
+    b
+}
+
 fn early_pose(pp: &Path, sf: &stream::StreamFrame) {
     let Some((fix, z0v)) = *POSE_FIX.lock().unwrap() else { return };
     let mut last = POSE_LAST.lock().unwrap();
@@ -1828,10 +1990,47 @@ fn fast_pose(pp: &Path, t: f64, ts: f64, twc: &slam::register::Tf) {
 }
 
 static UPS: std::sync::Mutex<std::collections::BTreeMap<u64, V3>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+/// 보관 장면에서 바닥이 보였을 때 잰 카메라 높이(바닥 높이계)
+static FLOORS: std::sync::Mutex<std::collections::BTreeMap<u64, f64>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// 가운데 값(없으면 0)
+fn median(it: impl Iterator<Item = f64>) -> f64 {
+    let mut v: Vec<f64> = it.collect();
+    if v.is_empty() {
+        return 0.0;
+    }
+    let mid = v.len() / 2;
+    *v.select_nth_unstable_by(mid, |x, y| x.partial_cmp(y).unwrap()).1
+}
+
+/// 바닥 높이계로 장면마다 높이를 고침: 그 장면 시각 ± ALT_WIN_S/2 안에서 바닥이 보인 장면들의 (지도 위 높이 − 잰 높이) 중앙값만큼 내림.
+/// 그 안에 바닥이 안 보였으면 시각이 가장 가까운 고침을 그대로 씀
+fn floor_alt(snap: &mut Snap) {
+    let floors = FLOORS.lock().unwrap();
+    let d: Vec<(f64, f64)> = snap.iter().filter_map(|(kf, _, p)| floors.get(&kf.seq).map(|h| (kf.t, p[2] - h))).collect();
+    drop(floors);
+    if d.is_empty() {
+        return;
+    }
+    let offs: Vec<f64> = snap
+        .iter()
+        .map(|(kf, _, _)| {
+            let near = d.iter().filter(|x| (x.0 - kf.t).abs() <= ALT_WIN_S / 2.0);
+            if near.clone().next().is_some() {
+                return median(near.map(|x| x.1));
+            }
+            let c = d.iter().min_by(|a, b| (a.0 - kf.t).abs().partial_cmp(&(b.0 - kf.t).abs()).unwrap()).unwrap().0;
+            median(d.iter().filter(|x| (x.0 - c).abs() <= ALT_WIN_S / 2.0).map(|x| x.1))
+        })
+        .collect();
+    for ((_, _, p), o) in snap.iter_mut().zip(offs) {
+        p[2] -= o;
+    }
+}
 
 fn snapshot(kfs: &kfstore::KfStore, fix: &M3, z0: f64) -> Snap {
     let ups = UPS.lock().unwrap();
-    kfs.kfs()
+    let mut snap = kfs.kfs()
         .iter()
         .filter(|kf| kfs.usable(kf))
         .map(|kf| {
@@ -1843,13 +2042,16 @@ fn snapshot(kfs: &kfstore::KfStore, fix: &M3, z0: f64) -> Snap {
                 Some(uc) => {
                     let u = mv(&r, uc);
                     let u = { let l = norm(&u).max(1e-9); u.map(|x| x / l) };
-                    let c = if u[2] > 25f64.to_radians().cos() { rot_between(&u, &[0.0, 0.0, 1.0]) } else { [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]] };
+                    let c = if u[2] > 50f64.to_radians().cos() { rot_between(&u, &[0.0, 0.0, 1.0]) } else { [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]] };
                     (kf.clone(), mm(&c, &r), [p[0], p[1], p[2] - z0])
                 }
                 None => (kf.clone(), r, [p[0], p[1], p[2] - z0]),
             }
         })
-        .collect()
+        .collect::<Snap>();
+    drop(ups);
+    floor_alt(&mut snap);
+    snap
 }
 
 /// 보관한 장면을 주어진 위치로 빈 지도·물체·지나온 길에 처음부터 쌓는다. 물체 id 는 next_id 부터.
@@ -1857,7 +2059,7 @@ fn snapshot(kfs: &kfstore::KfStore, fix: &M3, z0: f64) -> Snap {
 fn rebuild_maps(a: &Args, k: [f64; 4], snap: &Snap, next_id: u32, moved: (f64, f64), cache: Option<std::sync::Arc<RbCache>>) -> Rebuilt {
     let c0 = Instant::now();
     let mut grid = Grid::new(0.05);
-    let mut mem = Memory::new(0.012, 0.04);
+    let mut mem = Memory::new(OBJ_VOX, 0.04);
     mem.next = next_id;
     let (mut traj, mut map_traj) = (vec![], vec![]);
     let mut ckpts: Vec<std::sync::Arc<Ckpt>> = vec![];
@@ -1875,6 +2077,7 @@ fn rebuild_maps(a: &Args, k: [f64; 4], snap: &Snap, next_id: u32, moved: (f64, f
         }
         if let Some(ck) = c.ckpts.iter().rev().find(|ck| ck.i <= d && ck.i > 0) {
             (grid, mem, traj, map_traj) = (ck.grid.clone(), ck.mem.clone(), ck.traj.clone(), ck.map_traj.clone());
+            mem.next = mem.next.max(next_id); // 중간 상태의 다음 id 는 지난번 번호대: 그대로 쓰면 새 물체가 이미 있는 id 를 또 받음
             start = ck.i;
             ckpts = c.ckpts.iter().filter(|x| x.i <= start).cloned().collect();
             old_keys = c.keys[..start].to_vec(); // 이어 받은 앞부분은 그때 위치로 쌓은 것
@@ -1946,6 +2149,12 @@ fn install(a: &Args, k: [f64; 4], rb: Rebuilt, kfs: &kfstore::KfStore, fix: &M3,
 }
 
 /// 밀릴 때 분할 생략: 스트림이 SEG_SKIP_LAG 초 넘게 밀렸고 직전 분할 키프레임에서 SEG_SKIP_M 미터 · SEG_SKIP_DEG 도 안쪽이면 생략(SEG_SKIP_N 장째는 꼭 분할)
+/// 물체 점 칸(m): 보여 줄 점 · 색만 이 칸으로(병합 판정은 굵은 지지 칸 0.04 m)
+const OBJ_VOX: f64 = 0.006;
+/// 물체 관측 한 번에 쓰는 마스크 화소 상한(넘으면 고르게 솎음)
+const OBJ_PIX: usize = 6000;
+/// 같은 물체 점 파일을 다시 쓰는 최소 간격(장면 시각 초)
+const OBJ_PLY_GAP: f64 = 0.5;
 const SEG_SKIP_M: f64 = 0.10;
 const SEG_SKIP_DEG: f64 = 10.0;
 const SEG_SKIP_N: usize = 4;
@@ -2064,14 +2273,32 @@ fn smooth_depth(d: &[f32], w: usize, u: usize, v: usize) -> f32 {
 }
 
 /// 천장 면: 카메라보다 CEIL_MIN_M 넘게 위 점에서 RANSAC 으로 넓은 평면(법선이 지도 위쪽과 CEIL_TILT_DEG 안)을 찾아
-/// 점이 장면 점의 4 % · 200 개 넘게 붙으면 후보, CEIL_HITS 장면 연속 같은 면(높이 차 CEIL_BIN_M · 각도 10° 안)이면 천장으로 정한다.
+/// 점이 장면 점의 2 % · 40 개 넘게 붙으면 후보, CEIL_HITS 장면 연속 같은 면(높이 차 CEIL_BIN_M · 각도 10° 안)이면 천장으로 정한다.
 /// 정한 뒤로는 그 면에서 CEIL_CUT_M 아래보다 위인 점은 지도에 넣지 않는다(지도가 기울어도 면 그대로 자름).
 /// 카메라가 정한 때보다 CEIL_FLOOR_M 넘게 오르내리면(층이 바뀜) 다시 찾는다
 /// 카메라 깊이를 이 거리(m)까지만 씀(D435 깊이 오차 약 6.7 cm @ 4 m)
 const MAX_DEPTH_M: f64 = 4.0;
+/// 바닥 높이 칸이 바닥으로 인정받는 데 필요한 점 몫(화면 아래쪽 점 중)
+const FLOOR_MIN_FRAC: f64 = 0.08;
 /// 정한 천장 면(점 줄이 쓰고 물체 쪽이 읽음)
 static CEIL_TOP: std::sync::Mutex<Option<Plane>> = std::sync::Mutex::new(None);
 const CEIL_MIN_M: f64 = 0.3;
+/// 카메라 시선이 수평보다 이만큼(°) 넘게 위면 그 장면은 지도 · 물체에 넣지 않음(천장)
+const LOOK_UP_DEG: f64 = 20.0;
+/// 바닥 높이 원점을 정하는 데 모으는 카메라 높이 표본 수(장면마다 화면 아래쪽 점으로 잰 값, 중앙값을 씀)
+const Z0_SAMPLES: usize = 15;
+/// 바닥 높이계가 높이 어긋남을 재는 시간 폭(초): 이 안의 (지도 위 높이 − 잰 높이) 중앙값
+const ALT_WIN_S: f64 = 2.0;
+/// 바닥 높이계 고침을 보이는 위치에 옮기는 빠르기(m/s)
+const ALT_RATE: f64 = 0.3;
+/// 장면 사이 위치가 이만큼(m) 넘게 옮겨지면 위치 추적이 튄 것으로 보고 바닥 높이계 고침을 튄 높이만큼 함께 옮김
+const ALT_JUMP_M: f64 = 0.3;
+/// 바닥 높이계: 잰 높이 어긋남이 지금 고침과 이만큼(m) 넘게 다르면 그 장면 값은 버림(책상 윗면을 바닥으로 잰 경우)
+const ALT_GATE_M: f64 = 0.3;
+/// 실시간 카메라(IMU 없음): 시작 장면을 수평으로 보고, 바닥 합의는 이 각도(°) 이하의 기울기만 고침
+const LIVE_LEVEL_MAX_DEG: f64 = 15.0;
+/// 25° 넘게 기운 바닥 법선을 한 번에 고치기 전에 모으는 수(세 장마다 하나: 15 Hz 에서 약 3 초)
+const BIG_TILT_N: usize = 15;
 const CEIL_BIN_M: f64 = 0.1;
 const CEIL_HITS: u32 = 2;
 const CEIL_CUT_M: f64 = 0.1;
@@ -2142,7 +2369,7 @@ impl Ceil {
         let all_up: Vec<V3> = w.iter().filter(|p| p[2] > cam[2] + CEIL_MIN_M).copied().collect();
         let step = (all_up.len() / 3000).max(1);
         let up: Vec<V3> = all_up.iter().step_by(step).copied().collect();
-        let need = ((w.len() as f64 * 0.02).max(300.0) / step as f64) as usize;
+        let need = ((w.len() as f64 * 0.02).max(40.0) / step as f64) as usize; // 점 격자가 듬성(--scene-step 8, 장면당 약 4,800 점)해도 정해지게
         let f = self.fit(&up);
         if std::env::var("CEIL_DEBUG").is_ok() {
             println!("ceildbg up {} need {} best {:?}", up.len(), need, f.map(|(p, n)| (n, p.0[2], p.1 - dot(&p.0, cam))));
@@ -2173,7 +2400,7 @@ impl Ceil {
         let all_up: Vec<V3> = w.iter().filter(|p| dot(&n0, &sub(p, cam)) > h0 - 0.3).copied().collect();
         let step = (all_up.len() / 3000).max(1);
         let up: Vec<V3> = all_up.iter().step_by(step).copied().collect();
-        let need = ((w.len() as f64 * 0.01).max(150.0) / step as f64) as usize;
+        let need = ((w.len() as f64 * 0.01).max(20.0) / step as f64) as usize;
         let seen = self.fit(&up).filter(|(pl, k)| *k >= need && dot(&pl.0, &n0) > 20f64.to_radians().cos() && (pl.1 - dot(&pl.0, cam) - h0).abs() < 0.3).map(|x| x.0);
         let pl = match seen {
             Some(pl) => {
@@ -2197,9 +2424,10 @@ fn above_ceil(pl: &Plane, p: &V3) -> bool {
     dot(&pl.0, p) - pl.1 > -CEIL_CUT_M
 }
 
-/// 점 격자 → 청크 점 지도(카메라 좌표 그대로 넘기면 청크가 자기 기준 자세 좌표로 바꿔 담음). 천장 위 점은 빼고 넣는다
+/// 점 격자 → 청크 점 지도(카메라 좌표 그대로 넘기면 청크가 자기 기준 자세 좌표로 바꿔 담음). 천장 위 점은 빼고 넣는다.
+/// to_map 이 거짓이면 천장 찾기 · 자르기만(위를 보는 장면)
 #[allow(clippy::too_many_arguments)]
-fn chunk_points(k: [f64; 4], g: &PtsGrid, r: &M3, pwc: &V3, cm: &mut chunks::ChunkMap, kf: u32, seq: Option<u64>, ceil: &mut Ceil) {
+fn chunk_points(k: [f64; 4], g: &PtsGrid, r: &M3, pwc: &V3, cm: &mut chunks::ChunkMap, kf: u32, seq: Option<u64>, ceil: &mut Ceil, to_map: bool) {
     let [fx, fy, cx, cy] = k;
     let ax: Vec<f64> = (0..g.gw).map(|gx| ((g.off[0] + gx * g.step) as f64 - cx) / fx).collect();
     // 지도 높이 = r 셋째 줄 · 카메라 점 + 카메라 높이
@@ -2218,6 +2446,9 @@ fn chunk_points(k: [f64; 4], g: &PtsGrid, r: &M3, pwc: &V3, cm: &mut chunks::Chu
     if locked {
         let n = cm.cut_above(&|p: &V3| above_ceil(&top.unwrap(), p));
         common::info!("천장: 이미 쌓인 점 {n} 개 지움");
+    }
+    if !to_map {
+        return;
     }
     cm.add(kf, seq, r, pwc, pts.into_iter().zip(ws).filter(|(_, w)| top.is_none_or(|pl| !above_ceil(&pl, w))).map(|(p, _)| p));
 }
@@ -2336,9 +2567,21 @@ impl PtsWorker {
                 let _ = z.pts.set(Some(g.pack()));
             }
             let c1 = Instant::now();
-            chunk_points(s.k, &g, &r, &pwc, &mut s.chunks, kf, seq, &mut s.ceil);
+            chunk_points(s.k, &g, &r, &pwc, &mut s.chunks, kf, seq, &mut s.ceil, true);
             (s.t_grid, s.t_add, s.nf) = (s.t_grid + (c1 - c0).as_secs_f64(), s.t_add + c1.elapsed().as_secs_f64(), s.nf + 1);
             out::slow(c0);
+        });
+    }
+    /// 위를 보는 장면: 지도에는 넣지 않고 천장 높이 찾기에만 넘김(점 줄이 밀려 있으면 건너뜀)
+    fn ceil(&mut self, r: M3, pwc: V3, depth: Depth, rgb: Vec<u8>, w: usize, h: usize) {
+        if self.lane.pending() as usize >= PTS_QUEUE {
+            give_back(rgb, depth);
+            return;
+        }
+        self.lane.push(move |s: &mut PtsSt| {
+            let g = pts_grid(&s.a, s.k, &depth, &rgb, w, h, None);
+            give_back(rgb, depth);
+            chunk_points(s.k, &g, &r, &pwc, &mut s.chunks, 0, None, &mut s.ceil, false);
         });
     }
     /// 맡아 둘 장면: 점 격자만 만들어 붙이게 넘김
@@ -2370,7 +2613,7 @@ impl PtsWorker {
                     continue;
                 }
                 if let Some(g) = kf.pts_wait().as_ref().map(PtsGrid::from_z) {
-                    chunk_points(s.k, &g, r, p, cm, 0x8000_0000 | kf.seq as u32, Some(kf.seq), ceil);
+                    chunk_points(s.k, &g, r, p, cm, 0x8000_0000 | kf.seq as u32, Some(kf.seq), ceil, true);
                 }
             }
         });
@@ -2478,7 +2721,7 @@ fn map_frame(_a: &Args, k: [f64; 4], t: f64, r_: &M3, pwc_: &V3, floor_z: f64, d
     let raw_th = depth.raw().zip(depth.raw_above(0.2));
     for d in dets.iter().flatten().filter(|_| map_ok) {
         let c_obj = Instant::now();
-        let name = "object";
+        let name = seg::det_name(d.cls);
         let [x1, y1, x2, y2] = d.box_.map(|v| v as usize);
         let (bw, bh) = (x2 - x1, y2 - y1);
         erode_into(&d.mask, bw, bh, 3, &mut eb);
@@ -2510,7 +2753,7 @@ fn map_frame(_a: &Args, k: [f64; 4], t: f64, r_: &M3, pwc_: &V3, floor_z: f64, d
         if cnt < 80 {
             continue;
         }
-        let step = (cnt / 2500).max(1);
+        let step = (cnt / OBJ_PIX).max(1);
         pix.clear();
         pix.extend(valid.iter().step_by(step).map(|&o| {
             let o = o as usize;
@@ -2526,7 +2769,7 @@ fn map_frame(_a: &Args, k: [f64; 4], t: f64, r_: &M3, pwc_: &V3, floor_z: f64, d
         pts.clear();
         pts.extend(pix
             .iter()
-            .filter(|q| (q.2 - med).abs() < 0.25 * med + 0.1)
+            .filter(|q| (q.2 - med).abs() < 0.25 * med + 0.1 && !flying(depth, w, h, q.0, q.1, q.2))
             .map(|&(u, v, z)| {
                 let o = (v * w + u) * 3;
                 (to_w(&[(u as f64 - cx) / fx * z, (v as f64 - cy) / fy * z, z]), [rgb[o], rgb[o + 1], rgb[o + 2]])
@@ -2565,7 +2808,8 @@ fn map_frame(_a: &Args, k: [f64; 4], t: f64, r_: &M3, pwc_: &V3, floor_z: f64, d
             common::prof::time(common::prof::T::ObjPoints, c_obj);
         }
         let c_up = Instant::now();
-        let id = mem.update(name, d.score, &pts, med as f32, t, crop_score(rgb, w, h, x1, y1, bw, bh, m), crop, None);
+        // 카메라 위치를 넘김: 같은 물체를 다시 볼 때 시선 방향(깊이) 오차는 거리의 25 % 까지 봐줌(앞뒤로 밀려 새 물체로 갈라지지 않게)
+        let id = mem.update(name, d.score, &pts, med as f32, t, crop_score(rgb, w, h, x1, y1, bw, bh, m), crop, Some(pwc));
         if on_main {
             common::prof::time(common::prof::T::ObjUpdate, c_up);
         }
@@ -2585,15 +2829,30 @@ fn map_frame(_a: &Args, k: [f64; 4], t: f64, r_: &M3, pwc_: &V3, floor_z: f64, d
 }
 #[allow(clippy::too_many_arguments)]
 /// 지금 기억에 없는 물체의 파일(objects/O<id>_*)을 지운다: 다시 쌓기·병합으로 사라진 id 의 점·사진이 쌓여
-/// 사무실 스트림 끝에 objects/ 가 1,292 개 파일·64 MB 가 되던 것
-fn prune_object_files(dir: &Path, mem: &Memory) {
+/// 사무실 스트림 끝에 objects/ 가 1,292 개 파일·64 MB 가 되던 것.
+/// 실행 중(now = false)에는 두 번 잇달아 없을 때 지운다: 방금 빠진 id 를 아직 옛 view 로 그리는 페이지가 사진을 받게(바로 지우면 404).
+/// 다시 쌓기마다 부르므로 유예는 다시 쌓기 한 번(5 초 안팎). 끝낼 때(now = true)는 바로
+/// 메모리 기억 폴더(--serve)는 실행 중 지우기를 뷰 줄이 내보낸 판 기준으로 한다([`prune_published`]): 여기서는 끝낼 때만
+fn prune_object_files(dir: &Path, mem: &Memory, now: bool) {
+    if out::memory_only() && !now {
+        return;
+    }
+    static MARKED: std::sync::Mutex<Option<HashSet<String>>> = std::sync::Mutex::new(None);
     let live: HashSet<u32> = mem.objs.iter().map(|o| o.id).collect();
+    let mut marked = MARKED.lock().unwrap();
+    let prev = marked.take().unwrap_or_default();
+    let mut next = HashSet::new();
     for (name, _) in out::list_dir(&dir.join("objects")) {
         let Some(id) = Some(name.as_str()).and_then(|s| s.strip_prefix('O')).and_then(|s| s.split('_').next()).and_then(|s| s.parse::<u32>().ok()) else { continue };
         if !live.contains(&id) {
-            out::remove_file(&dir.join("objects").join(&name));
+            if now || prev.contains(&name) {
+                out::remove_file(&dir.join("objects").join(&name));
+            } else {
+                next.insert(name);
+            }
         }
     }
+    *marked = Some(next);
 }
 
 /// 이 높이(m) 넘는 막힘은 가구가 아니라 벽으로 본다(책상 0.75, 의자 등받이·모니터 1.2 안팎) — 방 나누기에 씀
@@ -2612,10 +2871,11 @@ fn write_view(dir: &Path, grid: &Grid, mem: &mut Memory, view: &mut ViewWorker, 
     let mut to_embed = vec![]; // 이번 회차에 바뀐 물체 사진: 끝에 한 묶음으로 사진 벡터에
     let mut objs = vec![];
     for i in 0..mem.objs.len() {
-        // 점 파일은 점(칸)이 5 % 넘게 늘었을 때만 다시 쓴다(관측마다 통째로 다시 쓰지 않게). 그 사이 바뀐 것은 다음 기록 때 함께.
+        // 점 파일: 처음 잡힌 물체는 바로(분할 마스크 + 깊이로 만든 RGB 점이 그 장면에 지도로), 그 뒤는 점(칸)이 5 % 넘게 늘었고 그 물체를
+        // 쓴 지 OBJ_PLY_GAP 이 지났을 때만 다시 쓴다(고운 칸은 금방 늘어 장면마다 통째로 다시 쓰고 뷰어도 장면마다 다시 받던 것). 그 사이 바뀐 것은 다음 기록 때 함께.
         let grown = {
             let o = &mem.objs[i];
-            o.dirty && (o.cells_saved == 0 || o.cells.len() * 20 > o.cells_saved * 21) && left > 0
+            o.dirty && (o.cells_saved == 0 || (o.cells.len() * 20 > o.cells_saved * 21 && (stamp - o.saved_t).abs() >= OBJ_PLY_GAP)) && left > 0
         };
         left -= grown as usize;
         let pts = if grown { Some(mem.refresh(i)) } else { None };
@@ -2625,6 +2885,7 @@ fn write_view(dir: &Path, grid: &Grid, mem: &mut Memory, view: &mut ViewWorker, 
             o.n_pts = pts.len();
             out::ply(&dir.join(format!("{base}_points.ply")), pts);
             o.cells_saved = o.cells.len();
+            o.saved_t = stamp;
             o.dirty = false;
             o.stamp += 1;
         }
@@ -2640,7 +2901,7 @@ fn write_view(dir: &Path, grid: &Grid, mem: &mut Memory, view: &mut ViewWorker, 
             o.crop_saved = o.crop_ver;
         }
         // 이름: 사진이 닮은 이름(--vocab)이 있으면 그것, 없으면 분할 모델이 준 이름
-        let look = embed::name(o.id, o.name != "object");
+        let look = shown_name(o);
         // 천장 면은 기억에 넣지 않음(위에서 볼 때 지도를 가림): 구조물 판정 표(--structural)로
         if embed::structure(o.id) == Some("ceiling") {
             continue;
@@ -2663,7 +2924,7 @@ fn write_view(dir: &Path, grid: &Grid, mem: &mut Memory, view: &mut ViewWorker, 
     }
     embed::submit(dir, to_embed);
     // 방 · 엣지 · map.pgm · view.json 짜기는 뷰 스레드가(본 스레드는 물체 JSON 과 격자 그림만 넘김)
-    let ol: Vec<_> = mem.objs.iter().map(|o| (o.id, o.pos, o.extent, o.state == "gone", embed::name(o.id, o.name != "object").map_or_else(|| o.name.clone(), |l| l.0))).filter(|o| embed::structure(o.0) != Some("ceiling")).collect();
+    let ol: Vec<_> = mem.objs.iter().map(|o| (o.id, o.pos, o.extent, o.state == "gone", shown_name(o).map_or_else(|| o.name.clone(), |l| l.0))).filter(|o| embed::structure(o.0) != Some("ceiling")).collect();
     let traj = view.traj_update(traj);
     let wall = if view.live { wall_ms() } else { 0.0 };
     view.send(ViewJob { gi, res: grid.res, objs, ol, traj, stamp, pose, cam: cam.clone(), scene: scene.clone(), wall });
@@ -2695,6 +2956,37 @@ struct ViewSt {
     tr: rooms::Tracker,
     log: std::sync::Arc<sgview::live::TrajLog>,
     n: u64,
+    /// 내보낸 판에 없는 물체 파일 → 처음 빠진 때(PHOTO_GRACE_S 지나도 계속 없으면 지움), 마지막으로 살핀 때
+    dead: HashMap<String, Instant>,
+    prune_t: Option<Instant>,
+}
+
+/// 내보낸 판에서 빠진 물체의 파일을 지우기까지 기다리는 시간(초): 앞 판을 그리는 페이지가 받을 틈
+const PHOTO_GRACE_S: f64 = 5.0;
+
+/// 방금 내보낸 판(ids)에 없는 물체 파일(objects/O<id>_*)을 PHOTO_GRACE_S 넘게 계속 없을 때 지움(1 초에 한 번 살핌).
+/// 내보낸 판에 있는 물체의 파일은 지우지 않는다(지우기가 내보내기 뒤에, 같은 줄에서)
+fn prune_published(st: &mut ViewSt, ids: &HashSet<u32>) {
+    if st.prune_t.is_some_and(|t| t.elapsed().as_secs_f64() < 1.0) {
+        return;
+    }
+    let now = Instant::now();
+    st.prune_t = Some(now);
+    let mut seen = HashSet::new();
+    for (name, _) in out::list_dir(&st.dir.join("objects")) {
+        let Some(id) = Some(name.as_str()).and_then(|s| s.strip_prefix('O')).and_then(|s| s.split('_').next()).and_then(|s| s.parse::<u32>().ok()) else { continue };
+        if ids.contains(&id) {
+            continue;
+        }
+        let since = *st.dead.entry(name.clone()).or_insert(now);
+        if since.elapsed().as_secs_f64() >= PHOTO_GRACE_S {
+            out::remove_file(&st.dir.join("objects").join(&name));
+            st.dead.remove(&name);
+        } else {
+            seen.insert(name);
+        }
+    }
+    st.dead.retain(|k, _| seen.contains(k));
 }
 
 /// 뷰 한 판 짜기: 방 나누기 · 엣지(graph::build), map.pgm, view.json(디스크) 또는 같은 프로세스 뷰어에 구조 그대로 건 판(--serve)
@@ -2710,7 +3002,7 @@ fn view_job(st: &mut ViewSt, j: ViewJob) {
     let (grid_j, rooms, doors, edges) = match j.gi {
         Some(mut g) => {
             let ol: Vec<_> = j.ol.iter().map(|o| (o.0, o.1, o.2, o.3, o.4.as_str())).collect();
-            let (rj, dj, ej) = graph::build(&mut st.tr, &g, j.res, &ol);
+            let (rj, dj, ej) = graph::build(&mut st.tr, &g, j.res, &ol, j.stamp);
             let pgm = std::mem::take(&mut g.pgm); // 머리까지 짜 둔 바이트 그대로(복사 없음)
             if out::memory_only() {
                 out::write_direct(&dir.join("map.pgm"), pgm); // 메모리: 판보다 먼저 걸림
@@ -2733,7 +3025,19 @@ fn view_job(st: &mut ViewSt, j: ViewJob) {
     st.n += 1;
     let len = st.log.len();
     if out::memory_only() {
+        // 사진(JPEG · 마스크 PNG)은 기록 줄이 나중에 쓰므로 view 가 먼저 나가면 목록에는 있는데 파일이 없다(다시 쌓기 뒤 최대 7 초 404):
+        // 아직 걸리지 않은 사진은 이 판에서 빼고 다음 판에 붙임
+        if let Some(objs) = head["objects"].as_array_mut() {
+            for o in objs.iter_mut() {
+                let ready = ["rgb", "mask"].iter().all(|k| o["rgbd"][k].as_str().is_none_or(|p| sgview::memfs::get(&dir.join(p)).is_some()));
+                if !ready {
+                    o.as_object_mut().unwrap().remove("rgbd");
+                }
+            }
+        }
+        let ids: HashSet<u32> = head["objects"].as_array().map_or_else(HashSet::new, |v| v.iter().filter_map(|o| o["id"].as_u64()).map(|x| x as u32).collect());
         sgview::live::publish(sgview::live::View::live(st.n, head, st.log.clone(), len));
+        prune_published(st, &ids);
     } else {
         out::write_owned(&dir.join("view.json"), st.log.view_bytes(&head, len));
     }
@@ -2753,7 +3057,7 @@ struct ViewWorker {
 impl ViewWorker {
     /// waker: 줄이 비면 깨울 루프(맡아 둔 판을 넘기게)
     fn new(dir: PathBuf, live: bool, waker: std::sync::Arc<common::rt::Waker>) -> ViewWorker {
-        let st = ViewSt { dir, tr: rooms::Tracker::default(), log: sgview::live::TrajLog::new(), n: 0 };
+        let st = ViewSt { dir, tr: rooms::Tracker::default(), log: sgview::live::TrajLog::new(), n: 0, dead: HashMap::new(), prune_t: None };
         ViewWorker { lane: common::rt::Lane::with_idle("view", st, 0, move || waker.wake()), stash: None, sent: 0, fresh: true, live }
     }
     fn traj_update(&mut self, traj: &[(f64, [f64; 3])]) -> TrajUpd {

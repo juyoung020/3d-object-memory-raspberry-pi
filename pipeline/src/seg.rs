@@ -311,19 +311,32 @@ pub struct SegRaw {
     pub pw: usize,
     /// 머리 출력 모델(NPU 만, 상위 300 고르기를 이 프로그램이 함): 단계 3 개마다 (상자 4, 점수 1, 계수 pc) 의 buf 안 시작. 없으면 det 가 [300, 6 + pc]
     pub heads: Option<[[usize; 3]; 3]>,
+    /// 머리 출력 모델의 클래스 수(점수 로짓 채널: ObjectSAM 1, COCO 80)
+    pub nc: usize,
 }
 
-/// 머리 출력(상자 거리 [4,n,n] · 점수 로짓 [1,n,n] · 계수 [pc,n,n], 보폭 8 · 16 · 32)에서 점수 conf 이상만 골라 [k, 6 + pc] 행으로(점수 큰 순, 최대 300).
-/// 모델 안 후처리(ONNX: 시그모이드 → 상위 300 → 상자 = (격자 + 0.5 ∓ 거리) × 보폭)와 같은 값. 로짓 문턱을 먼저 견줘 시그모이드는 남은 것만
-pub fn heads_to_det(buf: &[f32], heads: &[[usize; 3]; 3], pc: usize, s: usize, conf: f32, out: &mut Vec<f32>) {
+/// 머리 출력(상자 거리 [4,n,n] · 점수 로짓 [nc,n,n] · 계수 [pc,n,n], 보폭 8 · 16 · 32)에서 점수 conf 이상만 골라 [k, 6 + pc] 행으로(점수 큰 순, 최대 300).
+/// 칸마다 가장 높은 클래스 하나(nc = 1 이면 ObjectSAM, 80 이면 COCO). 모델 안 후처리(ONNX: 시그모이드 → 상위 300 → 상자 = (격자 + 0.5 ∓ 거리) × 보폭)와 같은 값.
+/// 로짓 문턱을 먼저 견줘 시그모이드는 남은 것만
+pub fn heads_to_det(buf: &[f32], heads: &[[usize; 3]; 3], nc: usize, pc: usize, s: usize, conf: f32, out: &mut Vec<f32>) {
     let thr = (conf / (1.0 - conf)).ln();
-    let mut cand: Vec<(f32, u8, u32)> = Vec::new();
+    let mut cand: Vec<(f32, u8, u32, u8)> = Vec::new();
+    let mut best: Vec<(f32, u8)> = Vec::new();
     for (l, hd) in heads.iter().enumerate() {
         let n = s >> (3 + l);
-        let cls = &buf[hd[1]..hd[1] + n * n];
-        for (i, &v) in cls.iter().enumerate() {
-            if v >= thr {
-                cand.push((1.0 / (1.0 + (-v).exp()), l as u8, i as u32));
+        let nn = n * n;
+        best.clear();
+        best.resize(nn, (thr, u8::MAX));
+        for k in 0..nc.max(1) {
+            for (b, &v) in best.iter_mut().zip(&buf[hd[1] + k * nn..hd[1] + (k + 1) * nn]) {
+                if v >= b.0 {
+                    *b = (v, k as u8);
+                }
+            }
+        }
+        for (i, &(v, k)) in best.iter().enumerate() {
+            if k != u8::MAX {
+                cand.push((1.0 / (1.0 + (-v).exp()), l as u8, i as u32, k));
             }
         }
     }
@@ -333,12 +346,12 @@ pub fn heads_to_det(buf: &[f32], heads: &[[usize; 3]; 3], pc: usize, s: usize, c
     }
     cand.sort_by(|a, b| b.0.total_cmp(&a.0));
     out.clear();
-    for &(sc, l, i) in &cand {
+    for &(sc, l, i, k) in &cand {
         let (hd, n, st) = (&heads[l as usize], s >> (3 + l), (8u32 << l) as f32);
         let (i, nn) = (i as usize, n * n);
         let (ax, ay) = ((i % n) as f32 + 0.5, (i / n) as f32 + 0.5);
         let b = |k: usize| buf[hd[0] + k * nn + i];
-        out.extend_from_slice(&[(ax - b(0)) * st, (ay - b(1)) * st, (ax + b(2)) * st, (ay + b(3)) * st, sc, 0.0]);
+        out.extend_from_slice(&[(ax - b(0)) * st, (ay - b(1)) * st, (ax + b(2)) * st, (ay + b(3)) * st, sc, k as f32]);
         out.extend((0..pc).map(|k| buf[hd[2] + k * nn + i]));
     }
 }
@@ -353,19 +366,32 @@ pub fn seg_pre(rgb: &[u8], w: usize, h: usize, inp: &mut SegIn) {
 
 /// 후처리 단계: 마스크 해독. 추론과 다른 스레드에서 돌려도 된다.
 pub fn seg_post(raw: &SegRaw, geom: LbGeom, w: usize, h: usize, conf: f32) -> Vec<Det> {
-    let dets = seg_post_any(raw, geom, w, h, conf);
-    // 클래스 없는 물체 모델(ObjectSAM)만 받는다: 클래스가 둘 이상인 모델(COCO 등)은 멈춤
-    if let Some(d) = dets.iter().find(|d| d.cls != 0) {
-        panic!("--seg: 클래스 {} 을 낸 모델 — 클래스 없는 ObjectSAM 분할 모델(1 클래스)만 쓴다", d.cls);
-    }
-    dets
+    seg_post_any(raw, geom, w, h, conf)
+}
+
+/// COCO 80 종 분할 모델(YOLO26-seg)이면 true: 물체 이름을 검출 클래스로 붙임(`make_seg` 가 모델 파일 이름으로 정함)
+pub static COCO_MODEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// COCO 80 종 이름(클래스 번호 순)
+pub const COCO: [&str; 80] = [
+    "person", "bicycle", "car", "motorcycle", "airplane", "bus", "train", "truck", "boat", "traffic light",
+    "fire hydrant", "stop sign", "parking meter", "bench", "bird", "cat", "dog", "horse", "sheep", "cow",
+    "elephant", "bear", "zebra", "giraffe", "backpack", "umbrella", "handbag", "tie", "suitcase", "frisbee",
+    "skis", "snowboard", "sports ball", "kite", "baseball bat", "baseball glove", "skateboard", "surfboard", "tennis racket", "bottle",
+    "wine glass", "cup", "fork", "knife", "spoon", "bowl", "banana", "apple", "sandwich", "orange",
+    "broccoli", "carrot", "hot dog", "pizza", "donut", "cake", "chair", "couch", "potted plant", "bed",
+    "dining table", "toilet", "tv", "laptop", "mouse", "remote", "keyboard", "cell phone", "microwave", "oven",
+    "toaster", "sink", "refrigerator", "book", "clock", "vase", "scissors", "teddy bear", "hair drier", "toothbrush",
+];
+/// 검출의 물체 이름: COCO 모델이면 클래스 이름, 클래스 없는 모델(ObjectSAM)이면 "object"
+pub fn det_name(cls: usize) -> &'static str {
+    if COCO_MODEL.load(std::sync::atomic::Ordering::Relaxed) { COCO.get(cls).copied().unwrap_or("object") } else { "object" }
 }
 
 fn seg_post_any(raw: &SegRaw, geom: LbGeom, w: usize, h: usize, conf: f32) -> Vec<Det> {
     if let Some(hd) = &raw.heads {
         thread_local!(static DET: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) });
         return DET.with_borrow_mut(|det| {
-            heads_to_det(&raw.buf, hd, raw.pc, SEG_S, conf, det);
+            heads_to_det(&raw.buf, hd, raw.nc, raw.pc, SEG_S, conf, det);
             decode(det, &raw.buf[raw.proto.0..raw.proto.0 + raw.proto.1], raw.pc, raw.ph, raw.pw, SEG_S, geom, w, h, conf)
         });
     }
@@ -558,11 +584,12 @@ struct Layout {
     proto: (usize, usize),
     p: (usize, usize, usize),
     heads: Option<[[usize; 3]; 3]>,
+    nc: usize,
 }
 #[cfg(feature = "dxrt")]
 impl Layout {
     fn apply(&self, raw: &mut SegRaw) {
-        (raw.det, raw.proto, raw.heads) = (self.det, self.proto, self.heads);
+        (raw.det, raw.proto, raw.heads, raw.nc) = (self.det, self.proto, self.heads, self.nc);
         (raw.pc, raw.ph, raw.pw) = self.p;
     }
 }
@@ -580,10 +607,12 @@ impl DxSeg {
                     hd[k] = eng.f32_span(i).0;
                 }
             }
-            common::info!("seg: NPU 만 도는 머리 출력 모델 {path}(상위 고르기는 이 프로그램이)");
-            Layout { det: (0, 0), proto: eng.f32_span(pi), p: (ps[1] as usize, ps[2] as usize, ps[3] as usize), heads: Some(heads) }
+            // 클래스 수 = 보폭 8 점수 머리 크기 / 80²
+            let nc = eng.f32_span(find("one2one_cv3.0/").unwrap()).1 / ((SEG_S / 8) * (SEG_S / 8));
+            common::info!("seg: NPU 만 도는 머리 출력 모델 {path}(클래스 {nc} 개, 상위 고르기는 이 프로그램이)");
+            Layout { det: (0, 0), proto: eng.f32_span(pi), p: (ps[1] as usize, ps[2] as usize, ps[3] as usize), heads: Some(heads), nc }
         } else {
-            panic!("--seg {path}: NPU 만 도는 머리 출력(출력 10 개) ObjectSAM 모델이 아님 — tools npu_prep 으로 만든 objectsam-*.dxnn 을 쓴다");
+            panic!("--seg {path}: NPU 만 도는 머리 출력(출력 10 개) 모델이 아님 — tools npu_prep 으로 끊은 objectsam-*.dxnn 이나 머리 출력 yolo26-*-seg.dxnn 을 쓴다");
         };
         DxSeg { eng, scratch: Default::default(), lay }
     }
