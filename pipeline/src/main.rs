@@ -410,6 +410,9 @@ fn shown_name(o: &maps::Obj) -> Option<(String, f32)> {
 }
 
 fn make_seg(path: &str) -> Box<dyn seg::Segmenter + Send> {
+    if path == "none" {
+        return Box::<segsim::NoSeg>::default();
+    }
     seg::COCO_MODEL.store(path.to_lowercase().contains("yolo"), std::sync::atomic::Ordering::Relaxed);
     #[cfg(feature = "dxrt")]
     if path.ends_with(".dxnn") {
@@ -1966,13 +1969,18 @@ fn early_pose(pp: &Path, sf: &stream::StreamFrame) {
     let Some((fix, z0v)) = *POSE_FIX.lock().unwrap() else { return };
     let mut last = POSE_LAST.lock().unwrap();
     let ok = !sf.lost() && (!sf.held() || sf.held_live());
-    if ok {
+    // 맡아 둔 장면(아직 이어지지 않은 새 지도): 위치는 있으니 카메라는 그 임시 위치로 움직여 보이고(held), 마지막 믿는 위치는 그대로 둔다
+    let held = !sf.lost() && !ok;
+    let now = (ok || held).then(|| {
         let (r, p) = (mm(&fix, &sf.r), mv(&fix, &sf.p));
         let pwc = [p[0], p[1], p[2] - z0v];
-        *last = Some((json!({"pos": pwc, "R": r}), [pwc[0], pwc[1], (r[1][2]).atan2(r[0][2])]));
+        (json!({"pos": pwc, "R": r}), [pwc[0], pwc[1], (r[1][2]).atan2(r[0][2])])
+    });
+    if ok {
+        *last = now.clone();
     }
-    let Some((cam, pose)) = last.as_ref() else { return };
-    out::write_direct(pp, out::json_bytes(&json!({"t": sf.t, "cam": cam, "pose": pose, "ok": ok, "wall": wall_ms()})));
+    let Some((cam, pose)) = now.as_ref().or(last.as_ref()) else { return };
+    out::write_direct(pp, out::json_bytes(&json!({"t": sf.t, "cam": cam, "pose": pose, "ok": ok, "held": held, "wall": wall_ms()})));
 }
 
 /// 장면 사이 위치(IMU 회전, 200 Hz)를 pose.json 으로: early_pose 와 같은 좌표 바꾸기. 같은 프로세스 뷰어가 메모리에서 읽으므로 디스크에는 쓰지 않음
@@ -2135,7 +2143,7 @@ fn install(a: &Args, k: [f64; 4], rb: Rebuilt, kfs: &kfstore::KfStore, fix: &M3,
     let mut rmem = rb.mem;
     let kept = rmem.adopt_ids(mem);
     (*grid, *mem, *traj, *map_traj) = (rb.grid, rmem, rb.traj, rb.map_traj);
-    mem.next = next;
+    mem.next = next.max(mem.next); // adopt_ids 가 겹친 id 를 바꾸며 새로 준 번호까지
     let newer = newer_than(kfs, fix, z0, rb.last_seq);
     let n_extra = rb.extra.len();
     if let Some(pw) = pw {
@@ -2766,10 +2774,17 @@ fn map_frame(_a: &Args, k: [f64; 4], t: f64, r_: &M3, pwc_: &V3, floor_z: f64, d
         if med > MAX_DEPTH_M {
             continue;
         }
+        // 깊이 허용 폭: 중앙값 둘레 3 × 1.4826 × MAD(물체가 마스크 대부분이면 몸통 깊이 폭), 아래는 D435 잡음(5 cm + 거리의 2 %),
+        // 위는 거리의 25 % + 10 cm(이 폭만 쓰면 2 m 에서 ±0.6 m 라 모니터 마스크가 뒤 벽까지 끌고 왔다)
+        for z in zs.iter_mut() {
+            *z = (*z - med).abs();
+        }
+        let mad = *zs.select_nth_unstable_by(mid, |x, y| x.partial_cmp(y).unwrap()).1;
+        let band = (3.0 * 1.4826 * mad).max(0.05 + 0.02 * med).min(0.25 * med + 0.1);
         pts.clear();
         pts.extend(pix
             .iter()
-            .filter(|q| (q.2 - med).abs() < 0.25 * med + 0.1 && !flying(depth, w, h, q.0, q.1, q.2))
+            .filter(|q| (q.2 - med).abs() < band && !flying(depth, w, h, q.0, q.1, q.2))
             .map(|&(u, v, z)| {
                 let o = (v * w + u) * 3;
                 (to_w(&[(u as f64 - cx) / fx * z, (v as f64 - cy) / fy * z, z]), [rgb[o], rgb[o + 1], rgb[o + 2]])

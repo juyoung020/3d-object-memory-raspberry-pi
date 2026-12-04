@@ -221,6 +221,10 @@ fn box_overlap(a: &Obj, b: &Obj) -> f64 {
 }
 /// 작은 쪽 굳은 칸 중 큰 쪽 굳은 칸과 겹쳐야 하는 비율(같은 물체 0.33, 나란한 모니터 둘 0.14)
 pub const LOOK_OVL: f32 = 0.25;
+/// 겹쳐 놓인 쌍둥이 규칙: 같은 이름 · 사진 코사인 · 상자 겹침(작은 상자 기준). 강의실 같은 모니터 둘(33 cm 어긋남) cos 0.98 · 겹침 0.30,
+/// 나란한 모니터 · 의자는 상자가 거의 안 겹침(0–0.12)
+pub const TWIN_COS: f32 = 0.95;
+pub const TWIN_OVL: f64 = 0.25;
 
 #[derive(Clone)]
 pub struct Crop {
@@ -246,8 +250,9 @@ pub struct Obj {
     pub state: &'static str,
     pub cells: FastMap<u64, OV>,
     pub support: FastMap<u64, u32>, // 굵은 칸 → 본 관측 수
-    pub crop: Option<Crop>, // 가장 크게 본 장면
+    pub crop: Option<Crop>, // 이긴 이름으로 검출된 관측 중 가장 크게 본 장면
     pub crop_area: u32,
+    pub crop_name: String, // 사진을 낸 관측의 검출 이름
     pub crop_ver: u32, // 사진이 바뀔 때마다 +1(뷰어는 이게 바뀔 때만 다시 받음)
     pub dirty: bool,
     pub stamp: u32,
@@ -526,7 +531,7 @@ impl Memory {
         for (id, n) in cand {
             let i = self.at[&id] as usize;
             let o = &self.objs[i];
-            if o.state == "gone" || o.name != name {
+            if o.state == "gone" || !compat(&o.name, name) {
                 continue;
             }
             let d = crate::geom::norm(&crate::geom::sub(&o.pos, c));
@@ -534,12 +539,18 @@ impl Memory {
                 continue;
             }
             let ov = n as f64 / nkeys.max(1) as f64;
+            // 붙여서 전형 크기 × SIZE_CAP + FIND_SLACK 을 넘는 물체는 후보가 아니다(칸 겹침으로 이어 붙으며 의자 하나가 2 m 까지 커지던 것)
+            if too_big((&o.name, &o.pos, &o.extent), (name, c, ext), FIND_SLACK) {
+                continue;
+            }
             let e = [0, 1, 2].map(|k| o.extent[k].max(ext[k]));
-            // 이름이 하나뿐인 분할 모델(object)은 이름으로 옆 물체를 가를 수 없다: 중심 문턱을 둘 중 작은 쪽 크기의 절반으로 좁힌다
+            // 이름이 하나뿐인 분할 모델(object)은 이름으로 옆 물체를 가를 수 없다: 중심 문턱을 둘 중 작은 쪽 크기의 절반으로 좁힌다.
+            // 이름이 있으면 0.6 × 크기, 전형 크기가 있는 이름은 0.6 × 가장 긴 전형 변으로 위를 막는다(커진 크기가 문턱을 넓혀 옆 물체 관측까지 끌어와 더 커지던 것)
             let gate = if name == "object" {
                 0.5 * crate::geom::norm(&[0, 1, 2].map(|k| o.extent[k].min(ext[k])))
             } else {
-                (0.6 * crate::geom::norm(&e)).max(0.5)
+                let g = (0.6 * crate::geom::norm(&e)).max(0.5);
+                typical(name).map_or(g, |l| g.min((0.6 * l[0]).max(0.5)))
             };
             // 딥러닝 깊이는 거리(시선 방향)가 주로 틀린다: 옆 방향은 같은 문턱, 시선 방향은 거리의 25 % 까지 더 허용
             let along_ok = cam.is_some_and(|cp| {
@@ -576,7 +587,7 @@ impl Memory {
                 self.objs.push(Obj {
                     id, name: name.into(), votes: FastMap::default(), score: 0.0, n_obs: 0, first_pos: c, pos: c,
                     extent: ext, last_seen: stamp, miss: 0, state: "seen", cells: FastMap::default(), support: FastMap::default(),
-                    crop: None, crop_area: 0, crop_ver: 0, dirty: true, stamp: 0, n_pts: 0, crop_saved: 0, cells_saved: 0, saved_t: 0.0, last_seg: self.n_seg,
+                    crop: None, crop_area: 0, crop_name: String::new(), crop_ver: 0, dirty: true, stamp: 0, n_pts: 0, crop_saved: 0, cells_saved: 0, saved_t: 0.0, last_seg: self.n_seg,
                     mdirty: true, solid: Default::default(), hist: Default::default(), emb: None, gcell: g,
                 });
                 self.centers.add(g, id);
@@ -629,9 +640,11 @@ impl Memory {
             o.pos = c;
             o.extent = ext;
         }
-        if crop_area > o.crop_area {
+        // 사진: 물체 이름(투표 1 위)으로 검출된 관측이 다른 이름 관측보다 먼저, 그다음 넓이(옆 물체 검출이 들어와도 그 사진이 남지 않게)
+        if (name == o.name, crop_area) > (o.crop_name == o.name, o.crop_area) {
             o.crop_area = crop_area;
             o.crop = Some(crop());
+            o.crop_name = name.into();
             o.crop_ver += 1;
         }
         if first {
@@ -684,8 +697,9 @@ impl Memory {
     /// 판 번호(stamp·crop_ver)는 옛 값에서 이어 가 뷰어가 바뀐 파일을 다시 받는다. 짝이 없는 물체는 받은 id 그대로.
     pub fn adopt_ids(&mut self, old: &Memory) -> usize {
         let mut taken = vec![false; old.objs.len()];
+        let mut adopted = vec![false; self.objs.len()];
         let mut n = 0;
-        for o in self.objs.iter_mut() {
+        for (oi, o) in self.objs.iter_mut().enumerate() {
             let reach = 0.5 * o.extent.iter().cloned().fold(0.0, f64::max) + 0.15;
             // 이름은 다시 쌓으면 표가 달리 갈려 바뀌기도 한다(모니터 → 책상): 위치로 짝짓고 같은 이름을 먼저
             let best = old
@@ -698,6 +712,7 @@ impl Memory {
                 .min_by(|a, b| (a.1, a.2).partial_cmp(&(b.1, b.2)).unwrap());
             let Some((j, _, _)) = best else { continue };
             taken[j] = true;
+            adopted[oi] = true;
             let p = &old.objs[j];
             o.id = p.id;
             o.stamp = p.stamp;
@@ -705,6 +720,7 @@ impl Memory {
             // (fr1_desk: mouse · teddy bear → glove · pillow). 실시간 사진은 보관 장면을 포함한 모든 장면 가운데 가장 크게 본 것이라 더 작지 않다
             if p.crop.is_some() {
                 (o.crop, o.crop_area, o.crop_ver, o.crop_saved) = (p.crop.clone(), p.crop_area, p.crop_ver, p.crop_saved);
+                o.crop_name = p.crop_name.clone();
             } else {
                 (o.crop_ver, o.crop_saved) = (p.crop_ver + 1, p.crop_saved);
             }
@@ -714,6 +730,18 @@ impl Memory {
                 o.mdirty = true;
             }
             n += 1;
+        }
+        // 짝이 없어 받은 id 를 그대로 쓴 물체가 다른 물체가 이어받은 id 와 같을 수 있다(중간 상태에서 이어 쌓은 물체는 지난번 번호대):
+        // 같은 id 둘은 점 · 사진 파일 하나를 나눠 쓰고 id → 자리 표가 한쪽만 가리킴 → 새 id 를 주고 점 · 사진을 다시 쓰게
+        let Memory { objs, next, .. } = self;
+        *next = (*next).max(old.next);
+        let held: FastSet<u32> = objs.iter().zip(&adopted).filter(|(_, a)| **a).map(|(o, _)| o.id).collect();
+        for (o, _) in objs.iter_mut().zip(&adopted).filter(|(o, a)| !**a && held.contains(&o.id)) {
+            common::info!("id 겹침: {}#{} → #{}", o.name, o.id, *next);
+            o.id = *next;
+            *next += 1;
+            o.emb = None; // 사진 벡터는 옛 id 에 딸림: 사진을 다시 쓰면 새 id 로 다시 냄
+            (o.dirty, o.cells_saved, o.crop_saved) = (true, 0, o.crop_ver.wrapping_add(1));
         }
         // 옛 기억이 마지막으로 가져온 뒤의 사진 벡터부터 이어 가져옴
         self.emb_gen = old.emb_gen;
@@ -900,9 +928,12 @@ impl Memory {
             a.miss = b.miss;
             a.state = b.state;
         }
-        if b.crop_area > a.crop_area {
+        // 사진: 합친 투표 1 위 이름으로 검출된 사진을 먼저, 그다음 넓이
+        let win = a.votes.iter().max_by(|x, y| x.1.partial_cmp(y.1).unwrap()).map(|x| x.0.clone()).unwrap_or_default();
+        if b.crop.is_some() && (b.crop_name == win, b.crop_area) > (a.crop.is_some() && a.crop_name == win, a.crop_area) {
             a.crop_area = b.crop_area;
             a.crop = b.crop.take();
+            a.crop_name = std::mem::take(&mut b.crop_name);
             a.crop_ver = a.crop_ver.max(b.crop_ver) + 1;
         } else if a.crop.is_some() {
             a.crop_ver += 1; // 병합 뒤 합친 물체의 가장 큰 사진으로 사진 벡터를 한 번 더(이름을 합친 물체로 다시 고름)
@@ -1009,19 +1040,21 @@ impl Memory {
 }
 
 
-/// 관측 점 → (중심, 크기(축마다 5 cm 이상), 굵은 칸 키)
+/// 관측 점 → (중심, 크기(축마다 5 cm 이상), 굵은 칸 키). 중심은 축마다 중앙값, 크기는 10–90 % 폭(Fusion++ 방식):
+/// 마스크 가장자리 번짐 · 깊이 튀는 점 몇 개가 중심 · 크기(같은 물체 찾기 문턱)를 끌고 가지 않게
 fn summarize(pts: &[(V3, [u8; 3])], sup: f64) -> (V3, V3, FastSet<u64>) {
-    let n = pts.len() as f64;
-    let mut c = [0.0; 3];
-    let (mut lo, mut hi) = ([f64::MAX; 3], [f64::MIN; 3]);
-    for (p, _) in pts {
-        for k in 0..3 {
-            c[k] += p[k] / n;
-            lo[k] = lo[k].min(p[k]);
-            hi[k] = hi[k].max(p[k]);
-        }
+    let (mut c, mut ext) = ([0.0; 3], [0.05; 3]);
+    let mut v: Vec<f64> = Vec::with_capacity(pts.len());
+    let at = |v: &mut Vec<f64>, q: f64| {
+        let i = ((v.len() - 1) as f64 * q) as usize;
+        *v.select_nth_unstable_by(i, |a, b| a.total_cmp(b)).1
+    };
+    for k in 0..3 {
+        v.clear();
+        v.extend(pts.iter().map(|(p, _)| p[k]));
+        c[k] = at(&mut v, 0.5);
+        ext[k] = (at(&mut v, 0.9) - at(&mut v, 0.1)).max(0.05);
     }
-    let ext = [0, 1, 2].map(|k| (hi[k] - lo[k]).max(0.05));
     // 이웃 점은 대개 같은 굵은 칸: 바로 앞과 같은 키는 다시 넣지 않음(이미 든 키 넣기는 표를 바꾸지 않으니 같은 집합·같은 차례)
     let mut ckeys: FastSet<u64> = FastSet::default();
     let mut last = None;
@@ -1069,6 +1102,33 @@ fn typical(name: &str) -> Option<[f64; 3]> {
         "potted plant" => [1.0, 0.7, 0.7],
         _ => return None,
     })
+}
+
+/// 분할 모델이 한 물체를 번갈아 부르는 이름 묶음(강의실 리플레이: 같은 모니터를 tv · laptop, 같은 키보드를 keyboard · remote)
+const COMPAT: &[&[&str]] = &[&["tv", "laptop"], &["keyboard", "remote"]];
+/// 같은 물체일 수 있는 이름 짝: 같은 이름이거나 같은 묶음
+fn compat(a: &str, b: &str) -> bool {
+    a == b || COMPAT.iter().any(|g| g.contains(&a) && g.contains(&b))
+}
+
+/// 합친 크기 상한: 전형 크기(두 이름 중 큰 쪽)의 이 배
+pub const SIZE_CAP: f64 = 1.3;
+/// 관측을 물체에 붙일 때(find) 크기 상한에 더하는 여유(m): 위치 · 깊이 오차로 어긋난 관측 상자가 작은 물체(병 · 키보드)를 여러 개로 가르지 않게
+pub const FIND_SLACK: f64 = 0.15;
+/// 두 상자(이름 · 중심 · 크기: 물체 둘 또는 물체와 관측)를 합친 상자의 긴 두 변이 전형 크기 × SIZE_CAP + slack 을 넘음
+/// (책상 줄이 tv 하나로, 의자 여럿이 의자 하나로 뭉치던 것). 가장 얇은 변은 깊이 오차 · 받침으로 늘어 보지 않는다. 전형 크기를 모르는 두 이름은 상한 없음
+fn too_big(a: (&str, &V3, &V3), b: (&str, &V3, &V3), slack: f64) -> bool {
+    let lim = match (typical(a.0), typical(b.0)) {
+        (Some(x), Some(y)) => if x[0] >= y[0] { x } else { y },
+        (Some(x), None) | (None, Some(x)) => x,
+        (None, None) => return false,
+    };
+    let ((pa, ea), (pb, eb)) = ((a.1, a.2), (b.1, b.2));
+    let mut e: Vec<f64> = (0..3)
+        .map(|k| (pa[k] + ea[k] / 2.0).max(pb[k] + eb[k] / 2.0) - (pa[k] - ea[k] / 2.0).min(pb[k] - eb[k] / 2.0))
+        .collect();
+    e.sort_by(|x, y| y.total_cmp(x));
+    e[0] > SIZE_CAP * lim[0] + slack || e[1] > SIZE_CAP * lim[1] + slack
 }
 
 /// 맞닿은 조각: 한 물체가 보는 방향마다 다른 부분(의자 등받이·앉는 판)만 잡혀 칸이 거의 안 겹친 채 둘셋으로 남는다.
@@ -1121,17 +1181,39 @@ fn emb_cos(a: &Obj, b: &Obj) -> Option<f32> {
 /// 맞닿은 조각([`touching`])도 같음. 사진 벡터(있을 때): 이름이 달라도 코사인 ≥ LOOK_COS 이고 작은 쪽 굳은 칸의 LOOK_OVL 이상이 큰 쪽 굳은 칸과
 /// 겹치면 같음(한 물체가 보는 방향에 따라 다른 이름으로 잡혀 둘로 남은 경우), 칸은 안 겹쳐도 상자가 작은 쪽의 60 % 이상 겹치고
 /// 코사인 ≥ BOX_COS 면 같음. 벡터는 종류까지만 가려서(나란한 모니터 둘도 0.92) 겹침 없이 벡터만으로는 합치지 않는다.
-/// 두께 방향으로만 밀려 떨어진 같은 물체([`slid`])도 같음
+/// 두께 방향으로만 밀려 떨어진 같은 물체([`slid`])도 같음.
+/// 다른 이름(호환 표 [`compat`] 밖)끼리는 사진 벡터 코사인 ≥ LOOK_COS 이고 사진 벡터 규칙(look · box · slid)이 맞을 때만,
+/// 합친 상자가 전형 크기 × SIZE_CAP 을 넘으면([`too_big`]) 다른 물체. 칸 겹침은 큰 쪽의 굳은 칸으로 센다
 fn same_thing(a: &Obj, b: &Obj, inter: usize, sup: f64) -> bool {
     let (frag_in, frag_ovl) = (0.7f32, 0.2f32); // 조각: 굳은 칸 70 % 가 상대 칸 안, 전체 칸 겹침 20 % 이상
+    if too_big((&a.name, &a.pos, &a.extent), (&b.name, &b.pos, &b.extent), 0.0) {
+        return false;
+    }
+    // 다른 이름끼리 칸 겹침 · 색 히스토그램만으로 합치면 책상 밑 의자가 책상에, 책상이 tv 에 먹혔다(강의실 리플레이 병합 593 번 중 586 번이 다른 이름)
+    let xcls = !compat(&a.name, &b.name);
+    if xcls && !emb_cos(a, b).is_some_and(|c| c >= LOOK_COS) {
+        return false;
+    }
     // 싼 검사부터(결과는 같음): 전형 크기 있는 같은 이름인지 → 이름 투표, 상자 겹침 → 사진 벡터
     let touch = || a.name == b.name && typical(&a.name).is_some() && votes_cos(a, b) >= 0.5 && touching(a, b, sup);
     let boxed = || a.emb.is_some() && b.emb.is_some() && box_overlap(a, b) >= 0.6 && emb_cos(a, b).is_some_and(|c| c >= BOX_COS);
+    // 겹쳐 놓인 쌍둥이: 같은 이름(묶음)이고 사진이 아주 닮았으며 상자가 작은 쪽의 TWIN_OVL 이상 겹침 — 단단한 물체 둘은 이만큼 겹쳐 놓일 수 없다
+    let twin = || {
+        let Some(cos) = emb_cos(a, b).filter(|&c| !xcls && c >= TWIN_COS) else { return false };
+        let ok = box_overlap(a, b) >= TWIN_OVL;
+        if ok {
+            common::info!("merge(twin): {}#{} + {}#{} cos {cos:.2} 상자 겹침 {:.2}", a.name, a.id, b.name, b.id, box_overlap(a, b));
+        }
+        ok
+    };
     if inter == 0 {
-        return touch() || boxed() || slid(a, b);
+        return touch() || boxed() || twin() || slid(a, b);
     }
-    let inter = inter as f32;
-    let (ns, nl) = (a.support.len().min(b.support.len()), a.support.len().max(b.support.len()));
+    // 큰 쪽은 굳은 칸(여러 관측이 지지한 칸)으로 센다: 한두 번 닿은 번짐 칸까지 든 큰 물체 칸 안에 옆 물체 검출이 통째로 들어가 먹히던 것
+    let (s, l) = if a.support.len() <= b.support.len() { (a, b) } else { (b, a) };
+    let lc = l.solid();
+    let inter = s.support.keys().filter(|k| lc.contains(k)).count() as f32;
+    let (ns, nl) = (s.support.len(), lc.len());
     let iou = inter / ((ns + nl) as f32 - inter).max(1.0);
     let ovl = inter / ns.max(1) as f32;
     // 이름 없는 분할 모델이 자른 물체끼리는 이름 표가 늘 같다(둘 다 "object", cos 1): 둘 다 사진 벡터가 있으면 사진으로 같은 것인지 본다
@@ -1173,13 +1255,13 @@ fn same_thing(a: &Obj, b: &Obj, inter: usize, sup: f64) -> bool {
     };
     let geo = iou >= 0.5 || ovl >= 0.6 || (ovl >= frag_ovl && frag());
     let by_sem = |sem: f32| if any_gone { sem >= 0.5 && geo } else { iou >= 0.5 || (ovl >= 0.6 && (sem >= 0.5 || app >= 0.8)) || (sem >= 0.5 && ovl >= frag_ovl && frag()) };
-    if by_sem(sem) {
+    if !xcls && by_sem(sem) {
         return true;
     }
     if let Some(c) = ecos.filter(|&c| c < SEM_COS && by_sem(1.0)) {
         common::info!("merge 막음(사진 다름): {}#{}({} 회) + {}#{}({} 회) 사진 cos {c:.2} 겹침 {ovl:.2}", a.name, a.id, a.n_obs, b.name, b.id, b.n_obs);
     }
-    touch() || look() || slid(a, b)
+    touch() || look() || twin() || slid(a, b)
 }
 
 /// 얇은 축 방향 틈(m): 같은 물체가 깊이 · 위치 오차로 두께 방향으로만 이만큼까지 밀려 둘로 남은 것을 합침
@@ -1252,11 +1334,64 @@ mod tests {
 
     #[test]
     fn look_alone_does_not_merge_neighbours() {
-        // 닮은 사진이어도 몸통이 거의 안 겹치면(작은 쪽의 20 %) 둘로 둔다: 나란한 모니터
+        // 닮은 사진이어도 몸통이 거의 안 겹치면(작은 쪽의 20 %) 둘로 둔다: 나란한 모니터(호환 묶음 밖 이름이라 연결에서 따로 생김)
         let mut m = Memory::new(0.012, 0.04);
-        let (a, b) = (block(&mut m, "tv", 0, 10), block(&mut m, "laptop", 9, 5));
+        let (a, b) = (block(&mut m, "tv", 0, 10), block(&mut m, "chair", 9, 5));
         assert_eq!(m.merge_pass_with(&vecs(a, b, 0.95)), 0);
         assert_eq!(m.objs.len(), 2);
+    }
+
+    #[test]
+    fn other_name_inside_is_not_eaten() {
+        // 책상 칸 안에 통째로 든 의자 검출(색도 같음): 사진 벡터 없이 칸 겹침 · 색만으로는 다른 이름을 합치지 않는다
+        let mut m = Memory::new(0.012, 0.04);
+        block(&mut m, "dining table", 0, 10);
+        block(&mut m, "chair", 2, 4);
+        assert_eq!(m.objs.len(), 2);
+        assert_eq!(m.merge_pass_with(&|_| None), 0);
+    }
+
+    #[test]
+    fn find_keeps_size_cap() {
+        // 칸이 31 % 겹친 의자 관측이라도 붙이면 전형 크기 × SIZE_CAP + FIND_SLACK 을 넘으면 새 물체(칸 겹침으로 이어 붙으며 의자 하나가 2 m 까지 커지던 것)
+        let mut m = Memory::new(0.012, 0.04);
+        block(&mut m, "chair", 0, 38);
+        block(&mut m, "chair", 30, 26);
+        assert_eq!(m.objs.len(), 2);
+        // 상한 안이면 그대로 붙음
+        let mut m = Memory::new(0.012, 0.04);
+        block(&mut m, "chair", 0, 38);
+        block(&mut m, "chair", 28, 10);
+        assert_eq!(m.objs.len(), 1);
+    }
+
+    #[test]
+    fn twin_merges_overlapping_copy() {
+        // 같은 이름 두 물체: 칸은 안 겹치고 상자만 작은 쪽의 29 % 겹침(중심 1.2 m, 상자 길이 1.7 m). 사진이 아주 닮으면(≥ TWIN_COS) 합침
+        let mut m = Memory::new(0.012, 0.04);
+        let (a, b) = (block(&mut m, "sink", 0, 10), block(&mut m, "sink", 30, 10));
+        assert_eq!(m.objs.len(), 2);
+        for o in m.objs.iter_mut() {
+            o.extent[0] = 1.7;
+        }
+        assert_eq!(m.merge_pass_with(&vecs(a, b, 0.92)), 0, "덜 닮은 사진은 그대로");
+        assert_eq!(m.merge_pass_with(&vecs(a, b, 0.97)), 1);
+    }
+
+    #[test]
+    fn adopt_ids_keeps_ids_unique() {
+        // 다시 쌓은 기억: 짝 없는 물체가 받은 id(5)를 다른 물체가 옛 기억에서 이어받으면, 짝 없는 쪽이 새 id 를 받는다
+        let mut old = Memory::new(0.012, 0.04);
+        old.next = 5;
+        block(&mut old, "chair", 0, 3);
+        let mut m = Memory::new(0.012, 0.04);
+        m.next = 5;
+        block(&mut m, "chair", 20, 3);
+        block(&mut m, "chair", 0, 3);
+        assert_eq!(m.adopt_ids(&old), 1);
+        let ids: FastSet<u32> = m.objs.iter().map(|o| o.id).collect();
+        assert_eq!(ids.len(), 2);
+        assert!(m.next > *ids.iter().max().unwrap());
     }
 
     #[test]
@@ -1306,7 +1441,7 @@ mod tests {
         let mut best = None;
         let mut bs = -1.0;
         for (i, o) in m.objs.iter().enumerate() {
-            if o.state == "gone" || o.name != name {
+            if o.state == "gone" || !compat(&o.name, name) {
                 continue;
             }
             let d = crate::geom::norm(&crate::geom::sub(&o.pos, c));
@@ -1314,8 +1449,16 @@ mod tests {
                 continue;
             }
             let ov = keys.iter().filter(|k| o.support.contains_key(k)).count() as f64 / keys.len().max(1) as f64;
+            if too_big((&o.name, &o.pos, &o.extent), (name, c, ext), FIND_SLACK) {
+                continue;
+            }
             let e = [0, 1, 2].map(|k| o.extent[k].max(ext[k]));
-            let gate = if name == "object" { 0.5 * crate::geom::norm(&[0, 1, 2].map(|k| o.extent[k].min(ext[k]))) } else { (0.6 * crate::geom::norm(&e)).max(0.5) };
+            let gate = if name == "object" {
+                0.5 * crate::geom::norm(&[0, 1, 2].map(|k| o.extent[k].min(ext[k])))
+            } else {
+                let g = (0.6 * crate::geom::norm(&e)).max(0.5);
+                typical(name).map_or(g, |l| g.min((0.6 * l[0]).max(0.5)))
+            };
             let along_ok = cam.is_some_and(|cp| {
                 let ray = crate::geom::sub(c, cp);
                 let rn = crate::geom::norm(&ray).max(1e-6);
