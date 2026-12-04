@@ -12,7 +12,7 @@
 //!   8 SUB   f64 run, u8 reset, u32 n × (u32 id, u32 점 판, u32 점 수, f32 × 12 자세(r 행 차례 + p)), u32 m × u32 없어진 id
 //!           (청크 점 지도: 자세가 바뀌었거나 점이 는 청크만 — 루프 클로저는 자세만 오고 점은 그대로)
 //!   9 PTS   u32 k × (u32 id, u32 점 판, u32 길이 + 청크 점 파일 바이트(u32 n + n × i16 xyz + n × u8 rgb)): 칸 8 로 알린 청크 중
-//!           이 페이지가 아직 그 판의 점을 못 받은 것, 새 청크부터. 한 덩어리에 PTS_BUDGET 바이트까지, 페이지 쪽 보낼 바이트가 쌓여 있으면
+//!           이 페이지가 아직 그 판의 점을 못 받은 것, 한 번도 못 받은 청크 먼저(새 청크부터) · 받은 청크의 새 판은 그 뒤. 한 덩어리에 PTS_BUDGET 바이트까지, 페이지 쪽 보낼 바이트가 쌓여 있으면
 //!           줄여서(느린 링크에서 밀린 바이트가 끝없이 늘지 않게) — 남은 것은 다음 덩어리로. 점은 페이지마다 파일 요청 없이 이 연결로만 간다
 //! 빈 덩어리(길이 0)는 살아 있음 알림.
 use crate::live::View;
@@ -380,12 +380,13 @@ pub fn frame(c: &mut Client, now: &Now) -> Option<Vec<u8>> {
             c.oct_run = Some(o.run);
         }
     }
-    // 청크 점: 이 페이지가 아는(칸 8) 청크 중 그 판의 점을 아직 못 받은 것, 새 청크(큰 id)부터 예산까지
+    // 청크 점: 이 페이지가 아는(칸 8) 청크 중 그 판의 점을 아직 못 받은 것. 한 번도 못 받은 청크 먼저(새 청크부터), 받은 청크의 새 판은 그 뒤:
+    // 쌓는 중인 마지막 청크는 장면마다 판이 바뀌어 새 청크부터만 고르면 늘 그 청크가 예산을 다 써 다른 청크가 밀렸다
     c.pts_pending = false;
     if let Some((_, p)) = &now.view {
         if let Some((_, dir, list)) = &p.sub {
             let mut want: Vec<&SubChunk> = list.iter().filter(|s| s.n > 0 && c.sub.contains_key(&s.id) && c.sub_pts.get(&s.id) != Some(&s.ver)).collect();
-            want.sort_unstable_by(|a, b| b.id.cmp(&a.id));
+            want.sort_unstable_by_key(|s| (c.sub_pts.contains_key(&s.id), std::cmp::Reverse(s.id)));
             if !want.is_empty() {
                 let mut sent = 0usize;
                 let mut at = None;

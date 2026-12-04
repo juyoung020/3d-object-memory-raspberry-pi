@@ -781,8 +781,10 @@ fn handle_one(s: &mut Vec<u8>, st: &Arc<State>, line: &str) {
 // ---------------------------------------------------------------------------------------------------------------------
 // /stream: server-sent events pushed on change. One thread serves every open page: it sleeps until a file or the view
 // changes (memfs::bump: the pipeline in this process publishes, or a 50 ms folder check for a separate viewer), then
-// sends each page what is new for it. An idle page gets a keepalive comment every 10 s.
+// sends each page what is new for it. An idle page gets a keepalive every KEEPALIVE (a binary page drops and reconnects a connection
+// that stays silent for 8 s, so a stalled link recovers by itself).
 // ---------------------------------------------------------------------------------------------------------------------
+const KEEPALIVE: Duration = Duration::from_secs(3);
 fn sse(event: &str, data: &str) -> String {
     format!("event: {}\ndata: {}\n\n", event, data)
 }
@@ -1026,7 +1028,7 @@ impl Server {
             return None;
         }
         let idle = self.conns.values().filter(|c| !c.stream && !c.busy).map(|c| Duration::from_secs(5).saturating_sub(c.last.elapsed())).min();
-        let keep = self.conns.values().any(|c| c.stream).then(|| Duration::from_secs(10).saturating_sub(self.quiet.elapsed()));
+        let keep = self.conns.values().any(|c| c.stream).then(|| KEEPALIVE.saturating_sub(self.quiet.elapsed()));
         match (idle, keep) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
@@ -1220,7 +1222,7 @@ impl Server {
             }
         }
         let now = memfs::change();
-        let keepalive = self.quiet.elapsed() > Duration::from_secs(10);
+        let keepalive = self.quiet.elapsed() > KEEPALIVE;
         let folder = !memfs::enabled(); // 따로 띄운 뷰어: 폴더를 볼 때마다
         if now != self.seen || keepalive || folder {
             self.seen = now;
