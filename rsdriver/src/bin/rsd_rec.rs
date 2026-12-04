@@ -1,5 +1,5 @@
 //! rsdriver 로 녹화(D435 녹화 도구): rgb · depth(정렬) · depth_raw · calib.json · frames.tsv 폴더.
-//!   rsd_rec <출력 폴더> [장면=60] [--size 640x480] [--color-size 1280x720] [--fps 30] [--exposure ms | --ae-cap ms] [--camera-profile librealsense|tracking] [--gain g] [--emitter on|off] [--ir] [--skip 30] [--writers 3] [--queue 150]
+//!   rsd_rec <출력 폴더> [장면=60] [--size 640x480] [--color-size 1280x720] [--fps 15] [--exposure ms | --ae-cap ms] [--camera-profile librealsense|tracking] [--gain g] [--emitter on|off] [--ir] [--skip 30] [--writers 3] [--queue 150]
 //! 폴더: rgb/ depth/(rsdriver 정렬, depth_rs.txt 도 이것을 가리킴) depth_raw/ yuyv/<시각>.bin(원본 YUYV) calib.json frames.tsv(시각·순번·메타·해시)
 //! --ir: 적외선 좌우를 EuRoC 꼴로 mav0/cam0/data/<ns>.png(왼쪽) · mav0/cam1/data/<ns>.png(오른쪽) + ir_times.txt(ns, 줄마다).
 //!       시각은 깊이 장치 시각(적외선과 같은 노출)을 컬러와 같은 차이로 시스템 시계에 옮긴 값. IMU(imu0.csv)를 mav0/imu0/data.csv 로 두면 EuRoC 녹화와 같은 꼴
@@ -10,7 +10,7 @@ fn main() {
     use tools::common::*;
     let a: Vec<String> = std::env::args().collect();
     if a.len() < 2 {
-        eprintln!("rsd_rec <출력 폴더> [장면=60] [--size WxH] [--color-size WxH] [--fps 30] [--exposure ms | --ae-cap ms] [--gain g] [--emitter on|off] [--ir] [--skip 30]");
+        eprintln!("rsd_rec <출력 폴더> [장면=60] [--size WxH] [--color-size WxH] [--fps 15] [--exposure ms | --ae-cap ms] [--gain g] [--emitter on|off] [--ir] [--skip 30]");
         std::process::exit(1);
     }
     let arg = |k: &str| a.iter().position(|x| x == k).and_then(|i| a.get(i + 1)).cloned();
@@ -26,7 +26,7 @@ fn main() {
         height: dh as u32,
         color_width: w as u32,
         color_height: h as u32,
-        fps: arg("--fps").and_then(|s| s.parse().ok()).unwrap_or(30),
+        fps: arg("--fps").and_then(|s| s.parse().ok()).unwrap_or(15),
         exposure_ms: arg("--exposure").and_then(|s| s.parse().ok()).unwrap_or(0.0),
         gain: arg("--gain").and_then(|s| s.parse().ok()).unwrap_or(-1),
         ae_cap_ms: arg("--ae-cap").and_then(|s| s.parse().ok()).unwrap_or(0.0),

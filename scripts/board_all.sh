@@ -178,7 +178,7 @@ record() {
   local name=$1 secs=$2 d=$REC/${STAMP}_$1
   mkdir -p "$REC"; rm -rf "$d"
   [ -e /dev/i2c-1 ] && "$REPO/target/release/imu_rec" /dev/i2c-1 "$d.imu0.csv" $((secs + 4)) & local ip=$!
-  "$REPO/target/release/rsd_rec" "$d" $((secs * 30)); local rc=$?
+  "$REPO/target/release/rsd_rec" "$d" $((secs * 15)); local rc=$?
   wait $ip 2>/dev/null; [ -f "$d.imu0.csv" ] && mv "$d.imu0.csv" "$d/imu0.csv"
   du -sh "$d" 2>/dev/null
   return $rc

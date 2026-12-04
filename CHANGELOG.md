@@ -7,7 +7,8 @@
 ## [Unreleased]
 
 ### Added
-- `slam::backend::SlamBackend`: 위치 프로그램을 갈아 끼우는 경계(같은 프로세스 처리 루프는 이 trait 만 봄, 지금 구현은 RTAB-Map 포팅판).
+- `slam::backend::SlamBackend`: 위치 프로그램을 갈아 끼우는 경계(같은 프로세스 처리 루프는 이 trait 만 봄, 구현은 RTAB-Map 포팅판 · 원본 RTAB-Map).
+- `rtabmap` 기능: 위치 추적을 원본 RTAB-Map 0.24.2(C++)로 돌린다(보드 빌드 기본, 설정 `docs/rtabmap_orig.ini`).
 - `rsd_rec --ir`: D435 적외선 좌우를 EuRoC 꼴(`mav0/cam0` · `mav0/cam1` · `ir_times.txt`)로 함께 녹화.
 - 실행 끝 요약에 장면 지연(`scene_ms`) · 복사(`copies`) · 기다림 · 락(`waits`) · 스레드별 CPU · 깨어남(`threads`) · 뷰어 깨움 수.
 - 상태 줄 `mem kf …`: 25 키프레임마다 프로세스 메모리 · 메모리 기억 폴더 · 보관 장면 크기.
@@ -38,6 +39,7 @@
 - MegaLoc · XFeat NPU 모델(`megaloc_168x224.dxnn` 120.5 MB · `xfeat_480x640.dxnn` 1.0 MB, INT8, CPU 작업 없음)과 주성분 1,024 투영(`megaloc_head_pca1024.bin`), 보드 확인 `scripts/board_lc_check.sh`.
 
 ### Changed
+- **호환 변경:** 실시간 카메라 · `rsd_rec` 녹화 기본 속도가 15 Hz(`--fps 15`).
 - 지나온 길이 장면 그래프 층을 켜지 않아도 바닥에 늘 보인다(Agent trajectory 로 끄고 켬).
 - **호환 변경:** IMU 모드에서 위치를 놓쳐 생긴 새 지도는 원래 지도와 이어질 때까지 맡아 두고 쌓지 않는다(`--imu-hold-wait` 기본 끝없음): 끝내 안 이어진 새 지도가 같은 책상 · 물체를 어긋난 자리에 한 번 더 남기던 것.
 - **호환 변경:** 점 지도 기본값: 깊이 한계 4 m(`--max-depth` · `--pts-depth`, D435 깊이 오차가 4 m 에서 약 7 cm), 점이 되는 칸은 키프레임 1 장에서 보이면(`--pts-obs 1`). 멀리 있는 물체의 점도 바로 쌓인다.

@@ -14,6 +14,8 @@ pub mod register;
 pub mod stream;
 pub mod app;
 pub mod backend;
+#[cfg(feature = "rtabmap")]
+pub mod rtab;
 pub mod bufpool;
 pub mod simd;
 pub mod imu;

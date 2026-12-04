@@ -1055,48 +1055,48 @@ mod sys {
 
 fn usage() {
     common::info!(
-        "ondevice slam (--tum|--rsdrec <폴더> [--rate R] [--stride N] | --realsense [--serial S] [--size 640x480] [--color-size 1280x720] [--fps 30] [--camera-profile librealsense|tracking] [--exposure ms | --ae-cap ms] [--gain 0..128])\n            [--config <ini>] [--out -|<파일>] [--send-every N] [--queue N] [--block|--drop]\n            [--poses <파일>] [--final-poses <파일>] [--stats <파일>] [--max-frames N] [--reset-file <파일>] [--reloc-wait 초] [--reset-at N] [--imu /dev/i2c-1 [--imu-calib <yaml>] [--imu-bridge 초] [--imu-max-blur 화소] [--imu-exposure 초] [--imu-min-inliers N] [--imu-min-ratio R] [--imu-hold-wait 초] [--imu-hold-min-nodes N]] [--imu-csv <imu0.csv> (재생)] [--stress-gap 주기:길이 [--stress-imu-gap]] [--stress-blur 노출초 [--stress-gyro <imu0.csv>]] [--Group/Name 값 ...]"
+        "ondevice slam (--tum|--rsdrec <폴더> [--rate R] [--stride N] | --realsense [--serial S] [--size 640x480] [--color-size 1280x720] [--fps 15] [--camera-profile librealsense|tracking] [--exposure ms | --ae-cap ms] [--gain 0..128])\n            [--config <ini>] [--out -|<파일>] [--send-every N] [--queue N] [--block|--drop]\n            [--poses <파일>] [--final-poses <파일>] [--stats <파일>] [--max-frames N] [--reset-file <파일>] [--reloc-wait 초] [--reset-at N] [--imu /dev/i2c-1 [--imu-calib <yaml>] [--imu-bridge 초] [--imu-max-blur 화소] [--imu-exposure 초] [--imu-min-inliers N] [--imu-min-ratio R] [--imu-hold-wait 초] [--imu-hold-min-nodes N]] [--imu-csv <imu0.csv> (재생)] [--stress-gap 주기:길이 [--stress-imu-gap]] [--stress-blur 노출초 [--stress-gyro <imu0.csv>]] [--Group/Name 값 ...]"
     );
 }
 
 /// 위치 프로그램 설정(명령줄을 `parse` 로 한 번 읽은 것)
 #[derive(Clone)]
 pub struct Args {
-    tum: String,
-    config: String,
+    pub(crate) tum: String,
+    pub(crate) config: String,
     out: String,
     poses: String,
     final_poses: String,
     stats: String,
     align: String,
     serial: String,
-    reset_file: String,
-    realsense: bool,
+    pub(crate) reset_file: String,
+    pub(crate) realsense: bool,
     driver: String,
     reloc_wait: f64,
     /// 이 시간(초) 이하의 빈틈만 그 자리에서 이어 붙임(그보다 길면 새 지도, 깊이 ICP 로 확인되면 예외)
     bridge_gap: f64,
-    reset_at: i64,
-    stride: usize,
+    pub(crate) reset_at: i64,
+    pub(crate) stride: usize,
     block: i32,
-    rate: f64,
+    pub(crate) rate: f64,
     exposure_ms: f64,
     ae_cap_ms: f64,
     camera_profile: String,
     gain: i32,
-    send_every: i64,
-    queue: usize,
+    pub(crate) send_every: i64,
+    pub(crate) queue: usize,
     w: u32,
     h: u32,
     /// --color-size: 컬러 크기(0 = --size 와 같음)
     color: (u32, u32),
     fps: u32,
     pub max_frames: i64,
-    overrides: Vec<(String, String)>,
+    pub(crate) overrides: Vec<(String, String)>,
     /// IMU 융합 모드: I2C 장치(빈 값 = 카메라 전용 모드)
-    imu: String,
+    pub(crate) imu: String,
     /// IMU-카메라 보정 yaml(빈 값 = 저장소 docs/imu_cam_calib.yaml 을 빌드에 넣은 것)
-    imu_calib: String,
+    pub(crate) imu_calib: String,
     /// 영상이 다 실패한 구간을 IMU 회전으로 이어 붙이는 최대 시간(초)
     imu_bridge: f64,
     /// IMU 모드: 번짐(자이로 각속도 × 노출 × 초점 거리, 화소)이 이보다 큰 장면은 위치만(지도에 안 넣음) · 다시 잡기 · 지도 잇기도 건너뜀
@@ -1111,7 +1111,7 @@ pub struct Args {
     /// IMU 모드: 앞의 믿는 지도 노드가 이보다 적으면(시작 직후) 기다리지 않고 바로 새 지도로
     imu_hold_min_nodes: f64,
     /// 녹화 IMU 재생(Kalibr imu0.csv): IMU 융합 모드를 --imu 대신 이 파일로(--tum · --rsdrec 재생과 함께)
-    imu_csv: String,
+    pub(crate) imu_csv: String,
     /// 끊김 시험: 주기:길이(초). 첫 장면부터 주기마다 길이만큼 장면을 빼고, --stress-imu-gap 이면 IMU 표본도 뺌
     stress_gap: (f64, f64),
     stress_imu_gap: bool,
@@ -1130,6 +1130,10 @@ impl Args {
     pub fn block_mode(&self) -> bool {
         let replay_max = !self.tum.is_empty() && self.rate == 0.0;
         if self.block < 0 { replay_max } else { self.block == 1 }
+    }
+    /// 실시간 카메라 입력(--realsense)인지(녹화 재생이 아님)
+    pub fn camera(&self) -> bool {
+        self.realsense
     }
 }
 
@@ -1161,7 +1165,7 @@ pub fn parse(argv: &[String]) -> Result<Args, i32> {
         color: (0, 0),
         w: 640,
         h: 480,
-        fps: 30,
+        fps: 15,
         max_frames: -1,
         overrides: vec![],
         imu: String::new(),
@@ -1417,7 +1421,7 @@ pub enum Sink {
 
 impl Sink {
     /// 받는 쪽이 닫혔으면 false
-    fn push(&mut self, f: OutFrame) -> bool {
+    pub(crate) fn push(&mut self, f: OutFrame) -> bool {
         match self {
             Sink::Pipe(w) => w.push(f),
             Sink::Local(l) => {
