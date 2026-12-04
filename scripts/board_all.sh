@@ -177,6 +177,7 @@ step "열 시험 ${THERMAL_S} 초" live thermal "$THERMAL_S"
 record() {
   local name=$1 secs=$2 d=$REC/${STAMP}_$1
   mkdir -p "$REC"; rm -rf "$d"
+  sudo -n /usr/sbin/sysctl -q vm.dirty_background_bytes=33554432 vm.dirty_bytes=134217728 # 쓰기 반영을 작게 자주(scripts/rec_dataset.sh 와 같음)
   [ -e /dev/i2c-1 ] && "$REPO/target/release/imu_rec" /dev/i2c-1 "$d.imu0.csv" $((secs + 4)) & local ip=$!
   "$REPO/target/release/rsd_rec" "$d" $((secs * 15)); local rc=$?
   wait $ip 2>/dev/null; [ -f "$d.imu0.csv" ] && mv "$d.imu0.csv" "$d/imu0.csv"
