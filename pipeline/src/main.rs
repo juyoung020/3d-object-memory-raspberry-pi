@@ -103,9 +103,9 @@ fn args(v: &common::cli::Argv) -> Args {
         save_every: get("--save-every").map_or(0.0, |s| s.parse().unwrap()),
         serve_exit: v.flag("--serve-exit"),
         no_drop: v.flag("--no-drop"),
-        scene_vox: get("--scene-vox").map_or(0.04, |s| s.parse().unwrap()),
+        scene_vox: get("--scene-vox").map_or(0.02, |s| s.parse().unwrap()),
         max_depth: get("--max-depth").map_or(4.0, |s| s.parse().unwrap()),
-        scene_step: get("--scene-step").map_or(8, |s| s.parse().unwrap()),
+        scene_step: get("--scene-step").map_or(4, |s| s.parse().unwrap()),
         pts_depth: get("--pts-depth").map_or(4.0, |s| s.parse().unwrap()),
         pts_obs: get("--pts-obs").map_or(1, |s| s.parse().unwrap()),
         // --slam "<slam_bridge 인자>": 위치 프로그램을 이 프로세스 안에서 돌려 장면을 메모리로 받음(스트림 입력과 같은 경로, 이름만 "--slam")
@@ -2377,7 +2377,7 @@ impl Ceil {
         let all_up: Vec<V3> = w.iter().filter(|p| p[2] > cam[2] + CEIL_MIN_M).copied().collect();
         let step = (all_up.len() / 3000).max(1);
         let up: Vec<V3> = all_up.iter().step_by(step).copied().collect();
-        let need = ((w.len() as f64 * 0.02).max(40.0) / step as f64) as usize; // 점 격자가 듬성(--scene-step 8, 장면당 약 4,800 점)해도 정해지게
+        let need = ((w.len() as f64 * 0.02).max(40.0) / step as f64) as usize; // 점 격자가 듬성(--scene-step 4, 장면당 약 19,000 점)해도 정해지게
         let f = self.fit(&up);
         if std::env::var("CEIL_DEBUG").is_ok() {
             println!("ceildbg up {} need {} best {:?}", up.len(), need, f.map(|(p, n)| (n, p.0[2], p.1 - dot(&p.0, cam))));

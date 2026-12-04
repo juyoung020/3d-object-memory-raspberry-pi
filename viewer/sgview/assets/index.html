@@ -7,8 +7,7 @@
 <style>
   :root { --bg0:#0b0e14; --bg1:#1b2130; --panel:rgba(20,24,33,.78); --ink:#e8ebf2; --mute:#8d95a8; --line:rgba(255,255,255,.08); --acc:#6aa8ff; }
   html, body { margin:0; height:100%; color:var(--ink); font:13px/1.45 "Segoe UI", system-ui, -apple-system, sans-serif; overflow:hidden;
-    background:radial-gradient(ellipse 120% 90% at 50% 38%, var(--bg1) 0%, #121722 55%, var(--bg0) 100%); }
-  body.plan { background:radial-gradient(ellipse 120% 90% at 50% 45%, #f7f8fa 0%, #e6e9ef 70%, #d9dde5 100%); }   /* plan view: light paper, the floor map white on it */
+    background:radial-gradient(ellipse 120% 90% at 50% 45%, #f7f8fa 0%, #e6e9ef 70%, #d9dde5 100%); }   /* light paper in both views (as ConceptGraphs / HOV-SG figures): photo-coloured points read better than on black */
   #view { position:absolute; inset:0; }
   canvas { display:block; }
   #boot { position:absolute; inset:0; display:flex; align-items:center; justify-content:center; pointer-events:none; color:var(--mute); font-size:14px; letter-spacing:.08em; z-index:3; transition:opacity .4s; }
@@ -161,7 +160,7 @@
     <div class="num" title="octree point map: splat diameter as a multiple of the local point spacing">3D map point size <input type="number" id="n_octk" value="1.3" min="0.5" max="4" step="0.1"></div>
     <div id="octinfo" class="mono"></div>
     <div class="num">3D map opacity <input type="number" id="n_sop" value="1" min="0.05" max="1" step="0.05"></div>
-    <div class="num" title="splat size / voxel: the map is sparse (4 cm voxels), 1.0 draws each point one voxel (4 cm) wide so floor, walls and desks read as surfaces; above 1.4 neighbouring points overlap">3D map splat × voxel <input type="number" id="n_ssize" value="1.0" min="0.1" max="4" step="0.05"></div>
+    <div class="num" title="splat size / voxel: 1.0 draws each point one voxel (2 cm by default) wide so floor, walls and desks read as surfaces; above 1.4 neighbouring points overlap">3D map splat × voxel <input type="number" id="n_ssize" value="1.0" min="0.1" max="4" step="0.05"></div>
     <div class="num">Point size × voxel <input type="number" id="n_psize" value="1.1" min="0.2" max="5" step="0.1"></div>
     <label class="row" title="plan: a footprint rectangle per object, 3D: a box, coloured by class (legend at the bottom: count per class)"><input type="checkbox" id="c_cls" checked> Objects as class-coloured boxes</label>
     <label class="row"><input type="checkbox" id="c_boxes"> Object boxes (state colour)</label>
@@ -511,13 +510,14 @@ function objVisible(o) {
 
 // ---------------- map ----------------
 let mapState = null;   // {w, h, rgba, tex, mesh, ver, key}
+const OCC_GREY = 168;   // occupied 2D map cell (PGM 0 = occupied, 205 = unknown, 254 = free)
 function paintRows(px, y0, y1) {   // px = PGM rows y0..y1; texture row 0 = min y
   const { w, h, rgba } = mapState;
   for (let r = y0; r <= y1; r++) {
     const src = (r - y0) * w, dst = (h - 1 - r) * w * 4;
     for (let x = 0; x < w; x++) {
       const v = px[src + x], o = dst + x * 4;
-      rgba[o] = rgba[o+1] = rgba[o+2] = v;
+      rgba[o] = rgba[o+1] = rgba[o+2] = v <= 90 ? OCC_GREY : v;   // occupied cells mid-grey, not black: the 3D points carry the walls' detail, the coarse cells only hint
       rgba[o+3] = v === 205 ? 0 : 255;   // 205 = unknown: fully transparent, only what SLAM has seen is drawn
     }
   }
@@ -584,13 +584,13 @@ function drawAligned() {
     alignState = { W, H, out, tex, mesh };
   }
   const { out, tex, mesh } = alignState;
-  const occ = (x, y) => x >= 0 && y >= 0 && x < w && y < h && rgba[(y * w + x) * 4] <= 90;
+  const occ = (x, y) => x >= 0 && y >= 0 && x < w && y < h && rgba[(y * w + x) * 4] === OCC_GREY;
   for (let j = 0; j < H; j++) {
     const v = v0 + (j + 0.5) * res;
     for (let i = 0; i < W; i++) {
       const u = u0 + (i + 0.5) * res, o = (j * W + i) * 4;
       const fx = (c * u - s * v - ox) / res - 0.5, fy = (s * u + c * v - oy) / res - 0.5, x0 = Math.floor(fx), y0 = Math.floor(fy);
-      if (occ(x0, y0) || occ(x0 + 1, y0) || occ(x0, y0 + 1) || occ(x0 + 1, y0 + 1)) { out[o] = out[o+1] = out[o+2] = 0; out[o+3] = 255; continue; }
+      if (occ(x0, y0) || occ(x0 + 1, y0) || occ(x0, y0 + 1) || occ(x0 + 1, y0 + 1)) { out[o] = out[o+1] = out[o+2] = OCC_GREY; out[o+3] = 255; continue; }
       const xn = Math.round(fx), yn = Math.round(fy);
       if (xn < 0 || yn < 0 || xn >= w || yn >= h) { out[o+3] = 0; continue; }
       const q = (yn * w + xn) * 4;
@@ -1887,7 +1887,7 @@ let planTheta = null;
 function mapTheta() {
   if (!mapState) return 0;
   const { w, h, rgba, res, ox, oy } = mapState, X = [], Y = [];
-  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) { const i = (y * w + x) * 4; if (rgba[i + 3] && rgba[i] <= 90) { X.push(ox + x * res); Y.push(oy + y * res); } }
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) { const i = (y * w + x) * 4; if (rgba[i + 3] && rgba[i] === OCC_GREY) { X.push(ox + x * res); Y.push(oy + y * res); } }
   if (X.length < 20) return 0;
   const R = Math.hypot(w, h) * res, nb = Math.ceil(2 * R / 0.1) + 2, Hu = new Float32Array(nb), Hv = new Float32Array(nb);
   let best = 0, bv = -1;
@@ -1988,13 +1988,13 @@ addEventListener("keydown", e => {
   if (k === "/") { e.preventDefault(); $("f_q").focus(); $("f_q").select(); }
 });
 
-// floor: fine grid that fades into the fog + a soft dark pad under the map (contact shadow), both well below the map's contrast
-const grid = new THREE.GridHelper(80, 160, 0x323b52, 0x232a3a); grid.rotation.x = Math.PI / 2; grid.position.z = -0.02;
+// floor: fine grid that fades into the fog + a faint pad under the map (contact shadow), both well below the map's contrast on the light page
+const grid = new THREE.GridHelper(80, 160, 0xb9c0cc, 0xcfd4dd); grid.rotation.x = Math.PI / 2; grid.position.z = -0.02;
 grid.material.transparent = true; grid.material.opacity = 0.45; grid.material.depthWrite = false; scene.add(grid);
-scene.fog = new THREE.Fog(0x141924, 10, 45);   // built-in materials (grid, lines, robot)
+scene.fog = new THREE.Fog(0xe6e9ef, 10, 45);   // built-in materials (grid, lines, robot)
 const floorPad = (() => {
   const c = document.createElement("canvas"); c.width = c.height = 256; const g = c.getContext("2d");
-  const r = g.createRadialGradient(128, 128, 10, 128, 128, 128); r.addColorStop(0, "rgba(0,0,0,0.55)"); r.addColorStop(0.55, "rgba(0,0,0,0.32)"); r.addColorStop(1, "rgba(0,0,0,0)");
+  const r = g.createRadialGradient(128, 128, 10, 128, 128, 128); r.addColorStop(0, "rgba(40,50,70,0.10)"); r.addColorStop(0.55, "rgba(40,50,70,0.06)"); r.addColorStop(1, "rgba(0,0,0,0)");
   g.fillStyle = r; g.fillRect(0, 0, 256, 256);
   const m = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), new THREE.MeshBasicMaterial({ map:new THREE.CanvasTexture(c), transparent:true, depthWrite:false, fog:false }));
   m.position.z = -0.015; m.visible = false; m.renderOrder = -1; scene.add(m); return m;
@@ -2195,11 +2195,11 @@ function frame(u8) {
       let [ver, p] = str16(a); const w = dv.getUint32(p, true), h = dv.getUint32(p + 4, true), full = u8[p + 8] === 1, k = dv.getUint32(p + 9, true), tiles = []; p += 13;
       for (let i = 0; i < k; i++) {
         const x0 = dv.getUint32(p, true), y0 = dv.getUint32(p + 4, true), tw = dv.getUint32(p + 8, true), th = dv.getUint32(p + 12, true); p += 16;
-        // PGM rows (row 0 = max y) → texture rows (row 0 = min y); 205 = unknown: transparent
+        // PGM rows (row 0 = max y) → texture rows (row 0 = min y); 205 = unknown: transparent; occupied → 168 (= OCC_GREY, this worker has no page globals)
         const rgba = new Uint8Array(tw * th * 4);
         for (let r = 0; r < th; r++) {
           const src = p + (th - 1 - r) * tw, dst = r * tw * 4;
-          for (let x = 0; x < tw; x++) { const v = u8[src + x], q = dst + 4 * x; rgba[q] = rgba[q + 1] = rgba[q + 2] = v; rgba[q + 3] = v === 205 ? 0 : 255; }
+          for (let x = 0; x < tw; x++) { const v = u8[src + x], q = dst + 4 * x; rgba[q] = rgba[q + 1] = rgba[q + 2] = v <= 90 ? 168 : v; rgba[q + 3] = v === 205 ? 0 : 255; }
         }
         p += tw * th;
         tiles.push({ x:x0, y:h - y0 - th, w:tw, h:th, rgba }); tr.push(rgba.buffer);
@@ -2527,7 +2527,7 @@ function onMapEvent(d) {
   for (let y = d.y0; y <= d.y1; y++) {
     for (let x = 0; x < rw; x++) {
       const v = g[(y - d.y0) * rw + x], o = (y * w + d.x0 + x) * 4;
-      rgba[o] = rgba[o+1] = rgba[o+2] = v; rgba[o+3] = v === 205 ? 0 : 255;   // texture row y = scenemap row y (already bottom-up): no flip
+      rgba[o] = rgba[o+1] = rgba[o+2] = v <= 90 ? OCC_GREY : v; rgba[o+3] = v === 205 ? 0 : 255;   // texture row y = scenemap row y (already bottom-up): no flip
     }
   }
   mapState.tex.needsUpdate = true;
