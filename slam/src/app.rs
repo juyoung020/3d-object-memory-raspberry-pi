@@ -1067,7 +1067,7 @@ pub struct Args {
     out: String,
     poses: String,
     final_poses: String,
-    stats: String,
+    pub(crate) stats: String,
     align: String,
     serial: String,
     pub(crate) reset_file: String,

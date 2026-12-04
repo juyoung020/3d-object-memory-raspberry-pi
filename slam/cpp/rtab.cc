@@ -7,6 +7,7 @@
 #include <rtabmap/core/CameraModel.h>
 #include <rtabmap/core/IMU.h>
 #include <rtabmap/core/IMUFilter.h>
+#include <rtabmap/core/Memory.h>
 #include <rtabmap/core/Odometry.h>
 #include <rtabmap/core/OdometryEvent.h>
 #include <rtabmap/core/OdometryInfo.h>
@@ -31,6 +32,13 @@
 
 using namespace rtabmap;
 using clk = std::chrono::steady_clock;
+
+// Rtabmap::_mapCorrection(비공개)을 쓰는 손잡이. 증분 지도에서 triggerNewMap 은 지도 보정을 그대로 두어 새 지도 첫 노드가
+// 옛 보정 × 위치 추적 위치에 놓이고, 새 지도 안에서 첫 최적화 때 뿌리 노드가 위치 추적 위치로 돌아가며 지도 전체가 옛 보정만큼 튐.
+// 위치 추적을 지도 좌표에서 다시 시작하므로 새 지도의 보정은 단위 행렬이어야 함(명시적 인스턴스화는 접근 제한을 받지 않음)
+struct MapCorrTag { using type = Transform Rtabmap::*; friend type member(MapCorrTag); };
+template <typename Tag, typename Tag::type M> struct Expose { friend typename Tag::type member(Tag) { return M; } };
+template struct Expose<MapCorrTag, &Rtabmap::_mapCorrection>;
 
 // 장면 플래그(slam::stream 과 같은 값)
 static const uint32_t kLost = 1, kNewMap = 2, kMapCorrected = 4, kHeld = 8, kGravity = 64;
@@ -63,21 +71,23 @@ struct Rtab {
     Rtabmap rtabmap;
     bool intermediate = false;
     float detection_rate = 1.f;
-    double reloc_wait = 1.0;  // 놓친 뒤 이 시간(초) 동안은 같은 지도에서 다시 잡기만 시도
+    double reloc_wait = 1.0;  // 놓친 뒤 이 시간(초) 동안은 같은 지도에서 다시 잡기만 시도(맡아 둔 지도에서도 이만큼 기다린 뒤 새 지도)
+    double gap_join = 2.0;    // 맡은 지도를 루프로 믿는 지도에 붙이는 것은 마지막 믿는 장면에서 이 시간(초) 안에 새 지도를 연 것만(오래 놓치면 그동안 돈 각도를 몰라 임시 위치가 틀림)
+    double gap_wait = 0.3;    // 장면 사이가 이 시간(초)을 넘게 빈 뒤(녹화 빈틈) 놓치면 기다리지 않고 바로 새 지도(지도 전체 루프 클로저로 찾음)
     double max_speed = 5.0;   // 장면 사이 위치가 이 속도(m/s)를 넘게 옮겨지면 잘못 맞춘 것으로 보고 놓침 처리(손에 든 카메라)
-    double hold_wait = 2.0;   // 새 지도가 이전 지도와 이 시간(초) 안에 이어지지 않으면 그대로 받아들여 쌓음
     const Transform optical = CameraModel::opticalRotation();
     // 아래는 리셋 때 처음으로
     std::deque<Ref> refs;
     size_t ref_next = 0;
-    double lost_since = -1, good_t0 = -1, good_t1 = -1, prev_stamp = 0, held_since = -1;
-    bool restart = false, fresh = true, anchored = true;
+    double lost_since = -1, good_t0 = -1, good_t1 = -1, prev_stamp = 0, last_t = -1, held_gap = 0, t_first = -1;  // t_first: 첫 장면 시각(로그의 초)
+    bool restart = false, fresh = true, anchored = true, lost_gap = false;
     int good_id = -1, held_last = -1;
     Transform prev_pose;  // 직전에 믿은 위치 추적 위치와 시각(속도 검사)
     double prev_t = -1;
     long n_fast = 0;
     uint32_t map_id = 0;
     Transform prev_corr = Transform::getIdentity();
+    cv::Mat cov_acc;  // 지난 노드 뒤 가장 큰 위치 추적 공분산
     std::map<int, Transform> sent_nodes;  // 보낸 노드 위치(지도 몸체 축)
     std::map<int, long> held_nodes;       // 맡아 둔 노드 id → 그 노드를 기준으로 맡긴 장면 수
     std::vector<Node> upd;                // 이번 장면의 그래프 블록(새로 생기거나 움직인 노드)
@@ -93,20 +103,21 @@ struct Rtab {
         long n = 0, n_slam = 0, feat = 0, inl = 0, lost = 0;
     } win;
     long n_reloc_try = 0;
-    long n = 0, n_lost = 0, n_newmap = 0, n_loop = 0, n_corr = 0, n_reloc = 0, n_held = 0, n_joined = 0, n_accept = 0;
+    long n = 0, n_lost = 0, n_newmap = 0, n_loop = 0, n_corr = 0, n_reloc = 0, n_held = 0, n_joined = 0, n_gated = 0;
 
     void clear() {
         odom->reset();
         rtabmap.resetMemory();
         refs.clear();
         ref_next = 0;
-        lost_since = good_t0 = good_t1 = held_since = -1;
+        lost_since = good_t0 = good_t1 = last_t = -1;
         prev_stamp = 0;
-        restart = false;
+        restart = lost_gap = false;
         fresh = anchored = true;
         good_id = held_last = -1;
         map_id = 0;
         prev_corr = Transform::getIdentity();
+        cov_acc = cv::Mat();
         prev_pose = Transform();
         prev_t = -1;
         sent_nodes.clear();
@@ -144,14 +155,16 @@ void* rtab_new(const char* ini, int n, const char* const* keys, const char* cons
         std::fprintf(stderr, "slam: 원본 RTAB-Map %s, 설정 %s, 바꾼 파라미터 %zu 개:", RTABMAP_VERSION, ini && *ini ? ini : "(기본값)", r->params.size());
         for (auto& kv : r->params) std::fprintf(stderr, " %s=%s", kv.first.c_str(), kv.second.c_str());
         std::fprintf(stderr, "\n");
-        // 놓쳤을 때 다시 잡기는 아래에서 직접 한다: 위치 추적이 혼자 '마지막 위치'에서 다시 시작하지 않게 함
+        int mi = Parameters::defaultVisMinInliers();
+        Parameters::parse(r->params, Parameters::kVisMinInliers(), mi);
+        // 놓쳤을 때 다시 잡기는 아래에서 직접 한다: 위치 추적이 혼자 '마지막 위치'에서 다시 시작하지 않게 함.
+        // 위치 추적만 맞은 점 15 개면 받음(장면 사이는 추측 위치로 좁혀 맞춰 틀린 짝이 적음). 루프 클로저는 Vis/MinInliers(기본 20), 다시 잡기는 25 이상
         ParametersMap op = r->params;
         op[Parameters::kOdomResetCountdown()] = "0";
+        op[Parameters::kVisMinInliers()] = std::to_string(std::min(mi, 15));
         r->odom.reset(Odometry::create(op));
         // 다시 잡기: 놓치기 전의 장면(기준 장면)과 지금 장면의 특징점을 직접 맞춰 위치를 구함
         ParametersMap rp = r->params;
-        int mi = Parameters::defaultVisMinInliers();
-        Parameters::parse(r->params, Parameters::kVisMinInliers(), mi);
         rp[Parameters::kVisMinInliers()] = std::to_string(std::max(mi, 25));
         r->reloc.reset(new RegistrationVis(rp));
         r->rtabmap.init(r->params, "");
@@ -178,6 +191,21 @@ static Transform restart_pose(Rtab& r) {
     const double ang = std::acos(std::clamp((d.r11() + d.r22() + d.r33() - 1.0) / 2.0, -1.0, 1.0)) * 180.0 / M_PI;
     std::fprintf(stderr, "slam: 놓친 동안 IMU 로 %.0f° 돎 → 그 방향으로 다시 시작\n", ang);
     return Transform(R.r11(), R.r12(), R.r13(), p.x(), R.r21(), R.r22(), R.r23(), p.y(), R.r31(), R.r32(), R.r33(), p.z());
+}
+
+static double rot_deg(const Transform& d) { return std::acos(std::clamp((d.r11() + d.r22() + d.r33() - 1.0) / 2.0, -1.0, 1.0)) * 180.0 / M_PI; }
+
+// 위치 추적을 p(위치 추적 좌표)에서 다시 시작. 다시 시작한 첫 장면이 새 지도를 열고 새 지도의 지도 보정은 단위 행렬로 시작하므로
+// 지금 지도 보정 C 를 곱한 지도 좌표에서 시작해야 보내는 위치가 이어진다(C 를 빼면 새 지도가 C 만큼 어긋나 쌓임)
+static void restart_odom(Rtab& r, const Transform& p) {
+    Transform C = r.rtabmap.getMapCorrection();
+    if (C.isNull()) C = Transform::getIdentity();
+    if (C.getNorm() > 0.01f || rot_deg(C) > 0.5) std::fprintf(stderr, "slam: 지도 보정 %.2f m · %.1f° 를 넣어 지도 좌표에서 다시 시작\n", C.getNorm(), rot_deg(C));
+    r.odom->reset(C * p);
+    // 위치 추적 좌표가 C 만큼 바뀜: 그 좌표로 적어 둔 기준 장면 · IMU 방향도 옮김
+    for (auto& ref : r.refs) ref.pose = C * ref.pose;
+    if (!r.imu_off.isNull()) r.imu_off = C.rotation() * r.imu_off;
+    r.prev_pose = Transform();  // 속도 검사가 이 옮김을 튄 것으로 보지 않게
 }
 
 // IMU 켜기: r_ci = IMU → OpenCV 카메라 회전(3×3 행 우선, Kalibr T_cam_imu)
@@ -231,12 +259,17 @@ int rtab_step(void* h, const uint8_t* color, int is_rgb, const uint16_t* depth_m
         auto c1 = clk::now();
         OdometryInfo info;
         Transform pose = r.odom->process(data, &info);
+        bool restarted = false;
+        if (r.t_first < 0) r.t_first = t;
+        const bool gap = r.last_t > 0 && t - r.last_t > r.gap_wait;
+        r.last_t = t;
         // 흔들린 장면에서 잘못 맞추면 위치가 한 번에 멀리 옮겨진다: 손에 든 카메라로 낼 수 없는 속도면 놓친 것으로 보고 직전 위치에서 다시 시작
         if (!pose.isNull() && !info.lost && !r.prev_pose.isNull()) {
             const double d = pose.getDistance(r.prev_pose), v = d / std::clamp(t - r.prev_t, 1.0 / 15, 0.5);
             if (v > r.max_speed) {
                 if (++r.n_fast <= 5) std::fprintf(stderr, "slam: 장면 %ld 위치가 한 번에 %.2f m(%.1f m/s) 옮겨짐 → 잘못 맞춘 것으로 보고 놓침 처리\n", r.n, d, v);
-                r.odom->reset(r.prev_pose);
+                restart_odom(r, r.prev_pose);
+                restarted = true;
                 pose = Transform();
                 info.lost = true;
             }
@@ -244,11 +277,15 @@ int rtab_step(void* h, const uint8_t* color, int is_rgb, const uint16_t* depth_m
         bool relocalized = false;
         if (pose.isNull() || info.lost) {
             pose = Transform();
-            if (r.lost_since < 0) r.lost_since = t;
+            if (r.lost_since < 0) {
+                r.lost_since = t;
+                r.lost_gap = gap;
+            }
             // 기준 장면을 최근 것부터 한 장면에 둘씩 돌아가며 맞춰 봄
             for (int k = 0; r.anchored && k < 2 && k < (int)r.refs.size(); ++k) {
                 Ref& ref = r.refs[r.refs.size() - 1 - (r.ref_next++ % r.refs.size())];
-                Signature cur(data);
+                // 기준 장면과 같게 날 사진에서 특징을 새로 뽑음(data 에는 위치 추적이 줄인 사진에서 뽑은 특징이 붙어 있음)
+                Signature cur(SensorData(bgr, depth, model, (int)r.n + 1, t));
                 RegistrationInfo ri;
                 Transform tr = r.reloc->computeTransformationMod(ref.sig, cur, Transform(), &ri);
                 ++r.n_reloc_try;
@@ -271,11 +308,11 @@ int rtab_step(void* h, const uint8_t* color, int is_rgb, const uint16_t* depth_m
                 std::fprintf(stderr, "slam: 장면 %ld 같은 지도에서 다시 잡음(%.2f 초 전 장면, 맞은 점 %d)\n", r.n, t - ref.t, ri.inliers);
                 break;
             }
-            // 기다려도 못 잡으면 마지막 위치에서 다시 시작 → 새 지도(이전 지도와 이어질 때까지 맡아 둠)
-            if (!relocalized && (!r.anchored || t - r.lost_since > r.reloc_wait)) {
+            // 기다려도 못 잡으면(빈틈 뒤면 바로) 마지막 위치에서 다시 시작 → 새 지도(이전 지도와 이어질 때까지 맡아 둠)
+            if (!relocalized && !restarted && (r.lost_gap || t - r.lost_since > r.reloc_wait)) {
                 // 믿는 지도가 3 초 몫도 안 되면 붙들 것이 없다: 처음부터 다시
                 if (r.anchored && r.good_t1 - r.good_t0 < 3.0) r.restart = true;
-                else r.odom->reset(restart_pose(r));
+                else restart_odom(r, restart_pose(r));
                 r.lost_since = -1;
             }
         }
@@ -286,20 +323,28 @@ int rtab_step(void* h, const uint8_t* color, int is_rgb, const uint16_t* depth_m
         // 새 지도는 위치 추적이 실제로 다시 시작한 장면(위치가 채워져 옴)에서만 연다
         bool new_map = false;
         if (!r.fresh && !relocalized && !pose.isNull() && !info.reg.covariance.empty() && info.reg.covariance.at<double>(0, 0) >= 9999) {
-            std::fprintf(stderr, "slam: 장면 %ld 위치 추적 다시 시작 → 새 지도\n", r.n);
+            r.held_gap = r.good_t1 >= 0 ? t - r.good_t1 : 1e9;
+            std::fprintf(stderr, "slam: 장면 %ld 위치 추적 다시 시작 → 새 지도(마지막 믿는 장면 %.1f 초 뒤)\n", r.n, r.held_gap);
             int id = r.rtabmap.triggerNewMap();
+            r.rtabmap.*member(MapCorrTag()) = Transform::getIdentity();
             r.map_id = id >= 0 ? (uint32_t)id : r.map_id + 1;
             new_map = true;
             r.held_last = -1;
-            if (r.good_id > 0) {
-                r.anchored = false;
-                r.held_since = t;
-            }
+            if (r.good_id > 0) r.anchored = false;
             ++r.n_newmap;
         }
         r.fresh = false;
+        // 노드 사이(1 Hz) 장면들의 가장 큰 위치 추적 공분산을 노드 링크에 씀(RtabmapThread 와 같게). 이번 장면 것만 넘기면 링크를 지나치게 믿어
+        // 맞는 루프가 RGBD/OptimizeMaxError 로 거부되고 틀린 루프는 그래프를 끌어당김
+        if (new_map) r.cov_acc = cv::Mat();
+        {
+            const cv::Mat& c = info.reg.covariance;
+            if (!pose.isNull() && !c.empty() && std::isfinite(c.at<double>(0, 0)) && c.at<double>(0, 0) > 0 && c.at<double>(0, 0) != 1.0 && c.at<double>(0, 0) < 9999 &&
+                (r.cov_acc.empty() || c.at<double>(0, 0) > r.cov_acc.at<double>(0, 0)))
+                r.cov_acc = c.clone();
+        }
         bool process = true;
-        const float det_rate = r.anchored ? r.detection_rate : std::max(r.detection_rate, 4.f);  // 이어지기를 기다리는 동안은 더 자주 찾아봄
+        const float det_rate = r.detection_rate;
         if (det_rate > 0 && r.prev_stamp > 0 && data.stamp() > r.prev_stamp && data.stamp() - r.prev_stamp < 1.0 / det_rate) process = false;
         if (process) r.prev_stamp = data.stamp();
         if (!process) {
@@ -318,23 +363,82 @@ int rtab_step(void* h, const uint8_t* color, int is_rgb, const uint16_t* depth_m
         }
         if (process) {
             OdometryEvent e(SensorData(), Transform(), info);
-            r.rtabmap.process(data, pose, info.reg.covariance, e.velocity());
+            // 루프 문턱(아래)에서 되돌릴 수 있게 지도 갱신 전 그래프 · 지도 보정을 적어 둠
+            const std::map<int, Transform> lp0 = r.rtabmap.getLocalOptimizedPoses();
+            const std::multimap<int, Link> k0 = r.rtabmap.getLocalConstraints();
+            Transform C0 = r.rtabmap.getMapCorrection();
+            if (C0.isNull()) C0 = Transform::getIdentity();
+            r.rtabmap.process(data, pose, r.cov_acc.empty() || new_map ? info.reg.covariance : r.cov_acc, e.velocity());
+            if (data.id() > 0) r.cov_acc = cv::Mat();
             out->slam_ms = ms_since(c2);
             loop = r.rtabmap.getLoopClosureId() > 0;
+            {
+                // 받은 루프 · 근처 링크마다 한 줄(어느 노드 · 시각끼리, 맞은 점, 지금 위치가 옮겨진 양)
+                const auto& sd = r.rtabmap.getStatistics().data();
+                auto st = [&](const std::string& k) { auto i = sd.find(k); return i == sd.end() ? 0.f : i->second; };
+                const int prox = (int)st(Statistics::kProximitySpace_last_detection_id());
+                const int to = loop ? r.rtabmap.getLoopClosureId() : prox;
+                const int cur = r.rtabmap.getLastLocationId();
+                if (to > 0 && !pose.isNull()) {
+                    Transform C1 = r.rtabmap.getMapCorrection();
+                    if (C1.isNull()) C1 = Transform::getIdentity();
+                    const Transform d = (C0 * pose).inverse() * C1 * pose;
+                    const double dm = d.getNorm(), dd = rot_deg(d);
+                    // 루프 문턱(반복 구조 = 같아 보이는 다른 곳을 잇는 루프는 맞은 점이 많고 서로 맞아 그래프 오차로는 못 거르므로 옮김 크기로 거름):
+                    //  같은 지도 조각 안(맞은 노드가 갱신 전 그래프에 있음): 맞은 노드부터 지나온 길 L 에 견줘 옮김이 0.3 m + 5 %·L, 10° + 0.5°/m 안
+                    //  맡은 조각을 믿는 지도에 붙임: 짧게(gap_join 초 안) 놓친 조각이고 옮김이 0.5 m · 15° 안일 때만(오래 놓쳤으면 임시 위치를 몰라 맞는지 알 수 없음)
+                    //  믿는 지도에 다른 맡은 조각을 끌어옴: 그 조각을 연 놓침을 모르므로 받지 않음
+                    //  맡은 조각끼리: 받음(둘 다 계속 맡아 둠)
+                    const bool same = lp0.count(to) > 0;
+                    const bool join = !r.anchored && r.rtabmap.getLocalOptimizedPoses().count(r.good_id);
+                    double path = 0;
+                    if (same) {
+                        const Transform* prev = nullptr;
+                        for (auto it = lp0.find(to); it != lp0.end(); ++it) {
+                            if (prev) path += prev->getDistance(it->second);
+                            prev = &it->second;
+                        }
+                        path += prev->getDistance(C0 * pose);
+                    }
+                    const bool ok = same ? (dm <= 0.3 + 0.05 * path && dd <= 10 + 0.5 * path)
+                                  : join ? (r.held_gap <= r.gap_join && dm <= 0.5 && dd <= 15)
+                                         : !r.anchored;
+                    const Signature* sa = r.rtabmap.getMemory()->getSignature(to);
+                    std::fprintf(stderr, "slam: %s %d(%.1f s) → %d(%.1f s), 맞은 점 %.0f, 지금 위치 옮김 %.2f m · %.1f°, %s %.1f → %s\n",
+                                 loop ? "루프" : "근처 링크", to, sa ? sa->getStamp() - r.t_first : 0.0, cur, t - r.t_first, st(Statistics::kLoopVisual_inliers()), dm, dd,
+                                 same ? "같은 조각, 지나온 길(m)" : join ? "맡은 조각 붙이기, 놓침(초)" : r.anchored ? "믿는 지도에 맡은 조각 끌어오기" : "맡은 조각끼리",
+                                 same ? path : join ? r.held_gap : 0.0, ok ? "받음" : "되돌림");
+                    if (!ok) {
+                        // 이번 노드에 붙은 루프 · 근처 링크를 지우고 그래프 · 지도 보정을 갱신 전으로(이번 노드는 이웃 링크로 이어 붙임).
+                        // 이번 장면이 노드로 남지 않았으면(조금만 움직여 RTAB-Map 이 지움) 그래프 · 지도 보정만 되돌림
+                        Memory* mem = const_cast<Memory*>(r.rtabmap.getMemory());
+                        std::multimap<int, Link> k1 = k0;
+                        std::map<int, Transform> p1 = lp0;
+                        if (const Signature* sc = mem->getSignature(cur)) {
+                            std::vector<int> drop;
+                            for (const auto& [o, l] : sc->getLinks()) {
+                                if (l.type() == Link::kNeighbor || l.type() == Link::kNeighborMerged) {
+                                    if (lp0.count(o)) k1.insert(std::make_pair(o, l.inverse()));
+                                } else if (o != cur) {
+                                    drop.push_back(o);
+                                }
+                            }
+                            for (int o : drop) mem->removeLink(cur, o);
+                            p1[cur] = C0 * sc->getPose();
+                        }
+                        r.rtabmap.setOptimizedPoses(p1, k1);
+                        r.rtabmap.*member(MapCorrTag()) = C0;
+                        loop = false;
+                        ++r.n_gated;
+                    }
+                }
+            }
             r.n_loop += loop;
             const auto& lp = r.rtabmap.getLocalOptimizedPoses();
+            // 새 지도는 RTAB-Map 루프 클로저로 믿는 지도에 링크될 때만 믿음(맡아 둔 노드는 아래 그래프 블록에서 믿는 노드로 다시 나감). 안 이어지면 끝까지 맡아 둠
             if (!r.anchored && lp.count(r.good_id)) {
                 r.anchored = true;
-                r.held_since = -1;
                 std::fprintf(stderr, "slam: 장면 %ld 이전 지도와 다시 이어짐\n", r.n);
-            }
-            // 이어지지 않은 채 hold_wait 초가 지나면 새 지도를 그대로 받아들임(위치 추적은 놓치기 전 위치에서 이어 왔으므로 같은 좌표로 쌓임).
-            // 맡아 둔 노드는 아래 그래프 블록에서 믿는 노드로 다시 나감
-            if (!r.anchored && r.held_since >= 0 && t - r.held_since > r.hold_wait) {
-                r.anchored = true;
-                r.held_since = -1;
-                ++r.n_accept;
-                std::fprintf(stderr, "slam: 장면 %ld 이전 지도와 %.0f 초 동안 이어지지 않아 새 지도를 그대로 이어 쌓음\n", r.n, r.hold_wait);
             }
             if (r.anchored && lp.count(r.rtabmap.getLastLocationId())) r.good_id = r.rtabmap.getLastLocationId();
             if (!r.anchored && data.id() > 0 && lp.count(r.rtabmap.getLastLocationId())) r.held_last = r.rtabmap.getLastLocationId();
@@ -359,7 +463,7 @@ int rtab_step(void* h, const uint8_t* color, int is_rgb, const uint16_t* depth_m
             ++r.n_corr;
         }
         const bool lost = pose.isNull() || info.lost || new_map || !r.anchored;
-        r.n_lost += lost;
+        r.n_lost += pose.isNull() || info.lost;  // 위치 추적이 위치를 못 낸 장면만(맡아 둔 지도에서 위치가 나온 장면은 놓침 아님)
 
         // 그래프 블록: 지도 갱신 뒤 새로 생기거나 움직인(행렬 원소 1e-3 넘게) 노드. 이어지지 않은 동안의 노드는 맡아 둠 표시로
         if (process) {
@@ -447,8 +551,8 @@ int rtab_graph(void* h, uint32_t* ids, uint32_t* held, double* T, int cap) {
 
 void rtab_free(void* h) {
     Rtab* r = static_cast<Rtab*>(h);
-    std::fprintf(stderr, "slam: 원본 RTAB-Map 장면 %ld, 놓침 %ld, 새 지도 %ld, 루프 클로저 %ld, 지도 보정 바뀜 %ld, 다시 잡음 %ld / %ld 번, 너무 빨라 버림 %ld, 맡긴 장면 %ld(이어져 들어감 %ld), 기다리다 받아들인 새 지도 %ld, IMU 표본 %ld\n", r->n,
-                 r->n_lost, r->n_newmap, r->n_loop, r->n_corr, r->n_reloc, r->n_reloc_try, r->n_fast, r->n_held, r->n_joined, r->n_accept, r->n_imu);
+    std::fprintf(stderr, "slam: 원본 RTAB-Map 장면 %ld, 놓침 %ld, 새 지도 %ld, 루프 클로저 %ld(옮김이 커 되돌림 %ld), 지도 보정 바뀜 %ld, 다시 잡음 %ld / %ld 번, 너무 빨라 버림 %ld, 맡긴 장면 %ld(링크로 이어져 들어감 %ld), IMU 표본 %ld\n", r->n,
+                 r->n_lost, r->n_newmap, r->n_loop, r->n_gated, r->n_corr, r->n_reloc, r->n_reloc_try, r->n_fast, r->n_held, r->n_joined, r->n_imu);
     r->rtabmap.close(false);
     delete r;
 }

@@ -49,6 +49,8 @@ pub struct Rtab {
     imu: Option<(std::sync::Arc<crate::imu::Ring>, f64)>,
     /// 녹화 IMU 재생(--imu-csv)
     replay: Option<crate::imu::CsvReplay>,
+    /// --stats: 장면마다 시각 · 상태(놓침 · 맡아 둠 · 새 지도 · 루프) · 특징 · 맞은 점
+    stats: Option<std::io::BufWriter<std::fs::File>>,
 }
 
 // SAFETY: 한 스레드(처리 루프)만 부른다
@@ -110,6 +112,14 @@ impl SlamBackend for Rtab {
             return false;
         }
         self.odom_ms += o.odom_ms;
+        if let Some(w) = self.stats.as_mut() {
+            use crate::stream::{HELD, LOST, NEW_MAP};
+            let st = if o.flags & HELD != 0 { "held" } else if o.flags & LOST != 0 { "lost" } else { "ok" };
+            // 끝 12 칸: 보낸 위치(지도 ← 카메라 광학, 3×4 행 순서). 놓친 장면은 0
+            let tm: Vec<String> = o.t.iter().map(|v| format!("{v:.5}")).collect();
+            let _ = std::io::Write::write_fmt(w, format_args!("{n},{:.6},{st},{},{},{},{},{},{:.1},{}
+", f.t, (o.flags & NEW_MAP != 0) as u8, (o.looped > 0) as u8, o.features, o.inliers, o.map_id, o.odom_ms, tm.join(",")));
+        }
         if o.slam_ms >= 0.0 {
             self.slam_ms.0 += o.slam_ms;
             self.slam_ms.1 += 1;
@@ -223,6 +233,14 @@ pub fn open(a: Args) -> Result<(Box<dyn SlamBackend>, Box<dyn FrameSource>, Opti
     });
     let block = a.block_mode();
     let sink = Sink::Local(LocalQ { q: Default::default(), cap: a.queue.max(1), block, written: 0, dropped: 0 });
-    let r = Rtab { h, sink, n: 0, send_every: a.send_every.max(1), reset_file: a.reset_file.clone(), reset_at: a.reset_at, odom_ms: 0.0, slam_ms: (0.0, 0), imu, replay };
+    let stats = if a.stats.is_empty() {
+        None
+    } else {
+        let mut w = std::io::BufWriter::new(std::fs::File::create(&a.stats).map_err(|e| format!("{}: {e}", a.stats))?);
+        std::io::Write::write_all(&mut w, b"seq,t,state,new_map,loop,features,inliers,map_id,odom_ms,t00,t01,t02,t03,t10,t11,t12,t13,t20,t21,t22,t23
+").map_err(|e| e.to_string())?;
+        Some(w)
+    };
+    let r = Rtab { h, sink, n: 0, send_every: a.send_every.max(1), reset_file: a.reset_file.clone(), reset_at: a.reset_at, odom_ms: 0.0, slam_ms: (0.0, 0), imu, replay, stats };
     Ok((Box::new(r), src, None))
 }
