@@ -8,6 +8,7 @@
   :root { --bg0:#0b0e14; --bg1:#1b2130; --panel:rgba(20,24,33,.78); --ink:#e8ebf2; --mute:#8d95a8; --line:rgba(255,255,255,.08); --acc:#6aa8ff; }
   html, body { margin:0; height:100%; color:var(--ink); font:13px/1.45 "Segoe UI", system-ui, -apple-system, sans-serif; overflow:hidden;
     background:radial-gradient(ellipse 120% 90% at 50% 38%, var(--bg1) 0%, #121722 55%, var(--bg0) 100%); }
+  body.plan { background:radial-gradient(ellipse 120% 90% at 50% 45%, #f7f8fa 0%, #e6e9ef 70%, #d9dde5 100%); }   /* plan view: light paper, the floor map white on it */
   #view { position:absolute; inset:0; }
   canvas { display:block; }
   #boot { position:absolute; inset:0; display:flex; align-items:center; justify-content:center; pointer-events:none; color:var(--mute); font-size:14px; letter-spacing:.08em; z-index:3; transition:opacity .4s; }
@@ -19,7 +20,8 @@
   .lbl.obj::before { content:""; display:inline-block; width:7px; height:7px; border-radius:50%; background:var(--c, #2ea043); margin-right:6px; vertical-align:1px; }
   .lbl.hot { font-size:12.5px; padding:4px 12px; background:rgba(16,19,27,.86); border-color:rgba(106,168,255,.55); z-index:2; }
   .lbl.layer { background:rgba(16,19,27,.55); border:1px solid rgba(255,255,255,.18); color:#c9cfdc; font-size:12px; font-weight:600; letter-spacing:.06em; border-radius:6px; transform:translate(-100%,-50%); }
-  .lbl.traj { background:rgba(47,129,247,.85); }
+  .lbl.traj { background:rgba(255,61,154,.85); }
+  .lbl.tstart { background:rgba(34,197,94,.85); }
   /* scene graph (plan slide 7): bare white node names, dark photo cards beside the objects */
   .lbl.gfloor, .lbl.groom { background:none; border:none; box-shadow:none; backdrop-filter:none; -webkit-backdrop-filter:none; padding:0 2px; color:#e6e9f0; text-shadow:0 1px 3px rgba(0,0,0,.9); }
   .lbl.gfloor { font-size:15px; font-weight:700; transform:translate(-50%,-130%); }
@@ -132,12 +134,12 @@
 <div id="show"></div>
 <div id="find"><input id="f_q" type="text" autocomplete="off" spellcheck="false" placeholder="Search objects in any words · 의자, something to drink …  ( / )"><button id="f_x" title="Clear (Esc)">✕</button>
   <div id="f_out"><div id="f_note"></div><div id="f_list"></div></div></div>
-<div id="keys"><b>Drag</b>orbit<b>Right-drag</b>pan<b>Wheel</b>zoom<b>Click an object</b>see its card<b>/</b>search<b>F</b>fit<b>T</b>top<b>Esc</b>clear<b>H</b>hide UI</div>
-<div id="legend"><i class="pt"></i><span id="lg_pt">3D map (camera colour)</span><i class="ln" style="--c:#ffffff"></i>Walls<i class="ln" style="--c:#2dd4bf"></i>Room outlines<i class="bx" style="--c:#3b82f6"></i>Rooms<i class="bx" style="--c:#f59e0b"></i>Doors<i class="dt" style="--c:#2ea043"></i>Objects (RGB)<i class="ln" style="--c:#e5534b"></i>Floor → room</div>
+<div id="keys"><b>Drag</b><span id="k_drag">pan</span><b>Wheel</b>zoom<b>Click an object</b>see its card<b>/</b>search<b>T</b>plan<b>F</b>3D<b>Esc</b>clear<b>H</b>hide UI</div>
+<div id="legend"><i class="ln" style="--c:#ff3d9a"></i>Walked path<i class="dt" style="--c:#22c55e"></i>Start</div>
 <button id="b_reset" title="Reset: re-acquire the camera pose and rebuild the map from empty" aria-label="Reset map"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/></svg></button>
 <div id="cam"><div class="hd">Camera</div><img id="cam_img" alt="live camera"></div>
 <div id="card"></div>
-<div id="tools"><button id="b_fit" title="Fit (F)">Fit</button><button id="b_top" title="Top view (T)">Top</button><button id="b_demo" title="Slow auto-rotate (R)">Demo</button><button id="b_q" title="Rendering quality">High</button><button id="b_panel" title="Settings (G)">Settings</button></div>
+<div id="tools"><button id="b_top" title="Floor plan: straight down, turned to the room walls (T)">Plan</button><button id="b_fit" title="3D orbit view (F)">3D</button><button id="b_demo" title="Slow auto-rotate (R)">Demo</button><button id="b_q" title="Rendering quality">High</button><button id="b_panel" title="Settings (G)">Settings</button></div>
 <div id="panel">
   <div id="status">waiting for view.json …</div>
   <div id="hud" class="mono"></div>
@@ -149,7 +151,7 @@
     <div class="num" title="depth steps smaller than this (log2 view depth, 0.025 ≈ 1.7 %: Kinect depth noise between neighbouring splats) are not shaded: the small depth jitter between overlapping splats of one surface stays unshaded, real edges and creases still darken">EDL tolerance <input type="number" id="n_edltol" value="0.025" min="0" max="0.1" step="0.002"></div>
     <label class="row"><input type="checkbox" id="c_labels" checked> Labels</label>
     <label class="row"><input type="checkbox" id="c_olabels" checked> Object name labels</label>
-    <div class="num" title="label only the N largest objects still in place, one per name (0 = every object with its id); labels that would overlap another are left out">Max object name labels <input type="number" id="n_olmax" value="10" min="0" max="200" step="1"></div>
+    <div class="num" title="label at most N objects still in place, by name: the largest of every class first, then the next largest of every class (0 = every object with its id); labels that would overlap another are left out">Max object name labels <input type="number" id="n_olmax" value="12" min="0" max="200" step="1"></div>
     <label class="row" title="short names beside each layer (3D map, objects, rooms)"><input type="checkbox" id="c_llabels"> Layer names</label>
     <label class="row"><input type="checkbox" id="c_points" checked> Segment points</label>
     <label class="row">Point colour
@@ -161,7 +163,8 @@
     <div class="num">3D map opacity <input type="number" id="n_sop" value="1" min="0.05" max="1" step="0.05"></div>
     <div class="num" title="splat size / voxel: the map is sparse (4 cm voxels), 1.0 draws each point one voxel (4 cm) wide so floor, walls and desks read as surfaces; above 1.4 neighbouring points overlap">3D map splat × voxel <input type="number" id="n_ssize" value="1.0" min="0.1" max="4" step="0.05"></div>
     <div class="num">Point size × voxel <input type="number" id="n_psize" value="1.1" min="0.2" max="5" step="0.1"></div>
-    <label class="row"><input type="checkbox" id="c_boxes"> Object boxes</label>
+    <label class="row" title="plan: a footprint rectangle per object, 3D: a box, coloured by class (legend at the bottom: count per class)"><input type="checkbox" id="c_cls" checked> Objects as class-coloured boxes</label>
+    <label class="row"><input type="checkbox" id="c_boxes"> Object boxes (state colour)</label>
     <label class="row"><input type="checkbox" id="c_struct" checked> Structural objects</label>
     <label class="row"><input type="checkbox" id="c_gone" checked> Gone objects</label>
     <label class="row" title="off: map points above the highest camera + 0.3 m and ceiling objects are hidden"><input type="checkbox" id="c_ceil"> 천장 보이기 (show ceiling)</label>
@@ -186,7 +189,7 @@
     <label class="row"><input type="checkbox" id="g_objs" checked> Objects</label>
     <label class="row"><input type="checkbox" id="g_thumbs" checked> Object photos</label>
     <label class="row"><input type="checkbox" id="g_agents" checked> Agent trajectory</label>
-    <label class="row"><input type="checkbox" id="g_rooms" checked> Rooms</label>
+    <label class="row"><input type="checkbox" id="g_rooms"> Rooms</label>
     <label class="row"><input type="checkbox" id="g_intra" checked> Doors · object relations (on, near)</label>
     <label class="row"><input type="checkbox" id="g_inter" checked> Floor → room → object edges</label>
     <div class="num">Objects layer z [m] <input type="number" id="n_objz" value="3" min="0" max="10" step="0.1"></div>
@@ -259,6 +262,21 @@ const controls = new THREE.OrbitControls(camera, renderer.domElement);
 controls.target.set(0, 0, 4);
 controls.enableDamping = true; controls.dampingFactor = 0.09; controls.autoRotateSpeed = 0.6;
 controls.update();
+// Plan view (the default; ?view=3d starts in 3D): the camera looks straight down through a narrow lens (FOV_PLAN, nearly orthographic:
+// a desk top and the floor under it land within 1 % of each other on screen), turned so the room's main wall direction runs along the
+// screen axes (planTheta). Drag pans, the wheel zooms; the map shows the floor 2D map as a light background and the 3D points only
+// in PLAN_BAND (no floor, no ceiling). 3D: the orbit view (drag orbits).
+const FOV_3D = 42, FOV_PLAN = 6, PLAN_BAND = [0.1, 1.9];
+let planMode = QS.get("view") !== "3d";
+function setPlan(on, redraw = true) {
+  planMode = on; camera.fov = on ? FOV_PLAN : FOV_3D; camera.updateProjectionMatrix();
+  controls.enableRotate = !on; controls.mouseButtons.LEFT = on ? THREE.MOUSE.PAN : THREE.MOUSE.ROTATE; controls.touches.ONE = on ? THREE.TOUCH.PAN : THREE.TOUCH.ROTATE;
+  document.body.classList.toggle("plan", on);
+  const b = document.getElementById("b_top"); if (b) { b.classList.toggle("on", on); $("b_fit").classList.toggle("on", !on); $("k_drag").textContent = on ? "pan" : "orbit"; }
+  if (on && controls.autoRotate) setDemo(false);
+  if (redraw) { if (view) { drawObjects(); drawGraph(); } invalidate(); }
+}
+setPlan(planMode, false);
 scene.add(new THREE.AmbientLight(0xffffff, 0.5));
 const sun = new THREE.DirectionalLight(0xffffff, 0.45); sun.position.set(0.4, -0.6, 1); scene.add(sun);   // lit materials (robot model); point/line materials are unlit
 
@@ -441,12 +459,12 @@ const pointUniforms = { scale:{ value:600 } };
 // The merged objects are the top layer: map points inside a registered object's box (centre ± extent / 2 + 3 cm) are not drawn,
 // so only the object's own RGB points stand there (objBoxes: up to OBJ_BOXES objects with points, most seen first).
 const OBJ_BOXES = 64;
-const monoUni = { on:{ value:1 }, zlo:{ value:0 }, zhi:{ value:2.5 }, ceil:{ value:1e9 }, nbox:{ value:0 },
+const monoUni = { on:{ value:1 }, zlo:{ value:0 }, zhi:{ value:2.5 }, ceil:{ value:1e9 }, floor:{ value:-1e9 }, nbox:{ value:0 },
                   boxC:{ value:Array.from({ length:OBJ_BOXES }, () => new THREE.Vector4()) }, boxH:{ value:Array.from({ length:OBJ_BOXES }, () => new THREE.Vector4()) } };
-const MONO_GLSL = `uniform float uMono; uniform float uMapCeil; uniform float uZlo; uniform float uZhi; uniform float uNBox; uniform vec4 uBoxC[${OBJ_BOXES}]; uniform vec4 uBoxH[${OBJ_BOXES}];
+const MONO_GLSL = `uniform float uMono; uniform float uMapCeil; uniform float uMapFloor; uniform float uZlo; uniform float uZhi; uniform float uNBox; uniform vec4 uBoxC[${OBJ_BOXES}]; uniform vec4 uBoxH[${OBJ_BOXES}];
   vec3 monoCol(float z){ float t = clamp((z - uZlo) / max(uZhi - uZlo, 0.3), 0.0, 1.0); return mix(vec3(0.12, 0.20, 0.31), vec3(0.58, 0.74, 0.90), t); }
   bool inObj(vec3 p){ for (int i = 0; i < ${OBJ_BOXES}; i++) { if (float(i) >= uNBox) break; if (all(lessThanEqual(abs(p - uBoxC[i].xyz), uBoxH[i].xyz))) return true; } return false; }`;
-const monoUniforms = () => ({ uMono:monoUni.on, uMapCeil:monoUni.ceil, uZlo:monoUni.zlo, uZhi:monoUni.zhi, uNBox:monoUni.nbox, uBoxC:monoUni.boxC, uBoxH:monoUni.boxH });
+const monoUniforms = () => ({ uMono:monoUni.on, uMapCeil:monoUni.ceil, uMapFloor:monoUni.floor, uZlo:monoUni.zlo, uZhi:monoUni.zhi, uNBox:monoUni.nbox, uBoxC:monoUni.boxC, uBoxH:monoUni.boxH });
 function objBoxes() {   // registered objects (merged, with points loaded — no hole while they load) still in place, not structure, at most 2.5 m wide
   const list = view ? view.objects.filter(o => o.points && (plyCache.get("p" + o.id) || {}).geom && o.state !== "gone" && !o.structural && Math.max(...o.extent) <= 2.5).sort((a, b) => (b.n_obs || 0) - (a.n_obs || 0)).slice(0, OBJ_BOXES) : [];
   list.forEach((o, i) => { monoUni.boxC.value[i].set(o.pos[0], o.pos[1], o.pos[2], 0); monoUni.boxH.value[i].set(o.extent[0] / 2 + 0.03, o.extent[1] / 2 + 0.03, o.extent[2] / 2 + 0.03, 0); });
@@ -463,7 +481,7 @@ function pointMat({ size, color = 0xffffff, vertexColors = false, rim = 0, opaci
     vertexShader:`attribute vec3 color; uniform float uSize; uniform float uScale; varying vec3 vC; varying float vPx; varying float vPad; ${mono ? MONO_GLSL : ""}
       void main(){ vC = color;
         ${mono ? `{ vec3 wp = (modelMatrix * vec4(position, 1.0)).xyz;
-          if (wp.z > uMapCeil || (uMono > 0.5 && inObj(wp))) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); gl_PointSize = 0.0; vPx = 1.0; vPad = 1.0; return; }   // ceiling cut · a registered object stands here
+          if (wp.z > uMapCeil || wp.z < uMapFloor || (uMono > 0.5 && inObj(wp))) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); gl_PointSize = 0.0; vPx = 1.0; vPad = 1.0; return; }   // height cut (ceiling; plan: PLAN_BAND) · a registered object stands here
           if (uMono > 0.5) vC = monoCol(wp.z); }` : ""}
         vec4 mv = modelViewMatrix * vec4(position,1.0); ${front ? "mv.xyz *= 0.996;" : ""}
         vPx = max(${square ? "2.0" : "3.0"}, uSize * uScale / -mv.z); vPad = vPx + ${square ? "0.0" : "3.0"}; gl_PointSize = vPad; gl_Position = projectionMatrix * mv; }`,
@@ -527,8 +545,11 @@ async function loadMap() {
   }
   mapState.ver = ver; mapState.tex.needsUpdate = true;
   queueAligned();
-  gMap.visible = opt("c_map"); invalidate();
+  gMap.visible = opt("c_map") || planMode; invalidate(); planMapFit();
 }
+// the first 2D map turns the plan view to the room walls (unless the user has moved the camera already)
+let planMapFitted = false;
+function planMapFit() { if (planMode && !planMapFitted && !userMoved && !QS.get("cam") && mapState) { planMapFitted = true; fitPlan(); } }
 
 // Slam maps are in the start-pose frame, so walls can run at any angle; drawn cell by cell a tilted wall is a staircase that reads as
 // dotted, doubled lines. When the server reports the wall direction θ (|θ| > 1°, with the wall segments) the occupancy is drawn
@@ -990,7 +1011,7 @@ function octFrame() {
   const R = oct.cur; oct.box = R ? R.box : null; oct.meta = R ? R.meta : null;
   // floor pad and grid go under the point map: framed before the octree list came (occupancy grid box, z 0 … 2), they sat
   // above the map's floor and the half-transparent dark pad dimmed everything below it (a white desk drew grey)
-  if (oct.box) { if (!userMoved && !QS.get("cam") && !octFitted) fitView(QS.get("top") === "1"); else { const b = contentBox(); if (b) stageFor(b); } octFitted = true; }
+  if (oct.box) { if (!userMoved && !QS.get("cam") && !octFitted) fitView(planMode); else { const b = contentBox(); if (b) stageFor(b); } octFitted = true; }
 }
 // file mode without the binary stream: the whole node list from octree.json
 async function loadOctree(o) {
@@ -1036,7 +1057,7 @@ function octMaterial() {
         if (vi < 0.0) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); gl_PointSize = 0.0; vC = vec3(0.0); vR = 0.0; vZ = 0.0; return; }
         float lv = nd.w - 16.0 * floor(nd.w / 16.0), sp = uVox * exp2(uDepthL - lv);
         vec3 wp = nd.xyz + position * sp * uG;
-        if (wp.z > uCeil || (uMono > 0.5 && inObj(wp))) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); gl_PointSize = 0.0; vC = vec3(0.0); vR = 0.0; vZ = 0.0; return; }   // ceiling cut (no re-upload) · a registered object stands here
+        if (wp.z > uCeil || wp.z > uMapCeil || wp.z < uMapFloor || (uMono > 0.5 && inObj(wp))) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); gl_PointSize = 0.0; vC = vec3(0.0); vR = 0.0; vZ = 0.0; return; }   // ceiling cut (no re-upload) · a registered object stands here
         vC = uMono > 0.5 ? monoCol(wp.z) : color; vec4 mv = modelViewMatrix * vec4(wp, 1.0);
         vec3 p = position; float idx = vi, d = 0.0;
         for (int i = 0; i < 8; i++) {
@@ -1231,6 +1252,67 @@ function drawObjects() {  invalidate();
     } else if (e.loading == null) { if (e.geom) e.geom.dispose(); plyCache.delete(k); }
   }
   if (kept) setTimeout(queueObjects, PLY_KEEP_MS);
+  drawClasses();
+}
+// ---------------- objects by class ----------------
+// One colour per class (fixed for the common ones, else from the name). Plan: a footprint rectangle per object; 3D: a box. Both are
+// turned to the plan's wall direction and fitted to the object's own points (3–97 % along each axis, so stray points do not stretch
+// them; the registered axis-aligned box until the points have loaded). The legend at the bottom counts the objects of each class.
+const CLASS_COL = { chair:0xf59e0b, tv:0x38bdf8, "dining table":0xa78bfa, laptop:0x22d3ee, keyboard:0xcbd5e1, mouse:0x94a3b8, person:0xf472b6, couch:0x84cc16, bottle:0x2dd4bf, book:0xfb923c, cup:0xfacc15 };
+const CLASS_SHOW = { tv:"tv · monitor", "dining table":"table · desk" };   // legend words for COCO names that read oddly in a classroom
+function classCol(n) { if (CLASS_COL[n] != null) return CLASS_COL[n]; let h = 0; for (const ch of String(n)) h = (h * 31 + ch.charCodeAt(0)) >>> 0; return new THREE.Color().setHSL((h % 360) / 360, 0.65, 0.62).getHex(); }
+const gCls = new THREE.Group(); scene.add(gCls);
+function objFoot(o, th) {   // {c, s, u0, u1, v0, v1, z0, z1}: ranges along (cos th, sin th), (−sin th, cos th) and z
+  const ent = plyCache.get("p" + o.id);
+  if (ent && ent.geom) {
+    if (ent.fp && ent.fp.th === th && ent.fp.g === ent.geom) return ent.fp;
+    const c = Math.cos(th), s = Math.sin(th), P = ent.geom.getAttribute("position").array, n = P.length / 3, st = Math.max(1, Math.floor(n / 4000)), U = [], V = [], Z = [];
+    for (let i = 0; i < n; i += st) { const x = P[3 * i], y = P[3 * i + 1]; U.push(c * x + s * y); V.push(-s * x + c * y); Z.push(P[3 * i + 2]); }
+    if (U.length >= 8) {
+      const q = A => { A.sort((a, b) => a - b); return [A[Math.floor(0.03 * A.length)], A[Math.min(A.length - 1, Math.floor(0.97 * A.length))]]; };
+      const [u0, u1] = q(U), [v0, v1] = q(V), [z0, z1] = q(Z);
+      return (ent.fp = { th, g:ent.geom, c, s, u0, u1, v0, v1, z0, z1 });
+    }
+  }
+  const [x, y, z] = o.pos, [ex, ey, ez] = o.extent.map(v => Math.min(v, 3) / 2);
+  return { c:1, s:0, u0:x - ex, u1:x + ex, v0:y - ey, v1:y + ey, z0:z - ez, z1:z + ez };
+}
+let classCount = new Map();
+function drawClasses() {
+  disposeGroup(gCls); classCount = new Map();
+  if (view && opt("c_cls")) {
+    if (planTheta == null && mapState) planTheta = mapTheta();
+    const th = planTheta ?? 0, fill = [], fcol = [], line = [], lcol = [], col = new THREE.Color();
+    const seg = (a, b) => { line.push(...a, ...b); lcol.push(col.r, col.g, col.b, col.r, col.g, col.b); };
+    for (const o of objs.values()) {
+      if (!objVisible(o) || o.structural) continue;
+      classCount.set(o.name, (classCount.get(o.name) || 0) + 1);
+      col.setHex(find.ids.size ? (find.ids.has(o.id) ? 0x22e85a : 0x9ca3af) : o.state === "gone" ? 0x6b7280 : classCol(o.name));   // a search paints its hits bright green, the rest grey
+      const f = objFoot(o, th), W = (u, v, z) => [f.c * u - f.s * v, f.s * u + f.c * v, z], q = [[f.u0, f.v0], [f.u1, f.v0], [f.u1, f.v1], [f.u0, f.v1]];
+      if (planMode) {
+        const P = q.map(([u, v]) => W(u, v, 0.05));
+        fill.push(...P[0], ...P[1], ...P[2], ...P[0], ...P[2], ...P[3]); for (let i = 0; i < 6; i++) fcol.push(col.r, col.g, col.b);
+        for (let i = 0; i < 4; i++) seg(P[i], P[(i + 1) % 4]);
+      } else {
+        for (const z of [f.z0, f.z1]) for (let i = 0; i < 4; i++) seg(W(...q[i], z), W(...q[(i + 1) % 4], z));
+        for (let i = 0; i < 4; i++) seg(W(...q[i], f.z0), W(...q[i], f.z1));
+      }
+    }
+    const geo = (p, c) => { const g = new THREE.BufferGeometry(); g.setAttribute("position", new THREE.BufferAttribute(new Float32Array(p), 3)); g.setAttribute("color", new THREE.BufferAttribute(new Float32Array(c), 3)); return g; };
+    if (fill.length) { const m = new THREE.Mesh(geo(fill, fcol), new THREE.MeshBasicMaterial({ vertexColors:true, transparent:true, opacity:0.3, depthTest:false, depthWrite:false, side:THREE.DoubleSide, fog:false })); m.renderOrder = 5; gCls.add(m); }
+    if (line.length) { const l = new THREE.LineSegments(geo(line, lcol), new THREE.LineBasicMaterial({ vertexColors:true, depthTest:!planMode, depthWrite:false, transparent:true, fog:false })); l.renderOrder = 6; gCls.add(l); }
+  }
+  classLegend();
+}
+// bottom legend: the classes on the map with their counts (largest first), the walked path, and the room / wall layers when shown
+function classLegend() {
+  const hex = n => "#" + new THREE.Color(classCol(n)).getHexString(), list = [...classCount].sort((a, b) => b[1] - a[1]), top = list.slice(0, 8);
+  let h = top.map(([n, k]) => `<i class="bx" style="--c:${hex(n)};background:${hex(n)}55"></i>${htmlEsc(CLASS_SHOW[n] || n)} <b>${k}</b>`).join("");
+  if (list.length > top.length) h += `<i></i>+${list.length - top.length} more`;
+  h += `<i class="ln" style="--c:#ff3d9a"></i>Walked path<i class="dt" style="--c:#22c55e"></i>Start`;
+  if (opt("g_rooms")) h += `<i class="bx" style="--c:#3b82f6"></i>Rooms<i class="bx" style="--c:#f59e0b"></i>Doors`;
+  if (opt("c_walls")) h += `<i class="ln" style="--c:#ffffff"></i>Walls`;
+  if ($("legend").innerHTML !== h) $("legend").innerHTML = h;
 }
 // all object boxes as one LineSegments: 12 edges per box, colour = object state
 const BOX_E = [0,1, 1,3, 3,2, 2,0, 4,5, 5,7, 7,6, 6,4, 0,4, 1,5, 2,6, 3,7];
@@ -1271,18 +1353,27 @@ async function loadRobotKind() { try { robotKind = (await (await fetch("/api/rob
 
 function drawGraph() {
   invalidate();
-  disposeGroup(gGraph);
+  disposeGroup(gGraph); classLegend();
   graphNodes = []; graphFloor = null; trajInfo = null;
-  // 지나온 길: 그래프 층과 따로 늘 바닥에(Agent trajectory 로 끄고 켬). 시간 차례 선, 오래될수록 옅게, 시작 고리, 끝에 길이
+  // 지나온 길: 그래프 층과 따로 늘 바닥에(Agent trajectory 로 끄고 켬). 시간 차례 띠(처음 옅은 분홍 → 지금 진한 분홍), 시작 초록 점, 지금 분홍 점, 끝에 길이
   const ag = ((view && view.graph && view.graph.nodes) || []).filter(n => n.kind === "agent").sort((a, b) => a.t - b.t);
   if (ag.length > 1 && opt("g_agents")) {
-    let len = 0; for (let i = 1; i < ag.length; i++) len += Math.hypot(ag[i].pos[0] - ag[i-1].pos[0], ag[i].pos[1] - ag[i-1].pos[1]);
-    const mk = z => { const p = [], c = []; ag.forEach((n, i) => { p.push(n.pos[0], n.pos[1], z); const t = i / (ag.length - 1), k = 0.35 + 0.65 * t; c.push(0.16 * k + (1 - k), 0.43 * k + (1 - k), 0.9 * k + (1 - k)); });
-      const g = new THREE.BufferGeometry(); g.setAttribute("position", new THREE.BufferAttribute(new Float32Array(p), 3)); g.setAttribute("color", new THREE.BufferAttribute(new Float32Array(c), 3)); return g; };
-    gGraph.add(new THREE.Line(mk(0.06), new THREE.LineBasicMaterial({ vertexColors:true })));
-    const s0 = ag[0].pos;
-    const ring = new THREE.Mesh(new THREE.RingGeometry(0.1, 0.16, 24), new THREE.MeshBasicMaterial({ color:0x2ea043, side:THREE.DoubleSide })); ring.position.set(s0[0], s0[1], 0.07); gGraph.add(ring);
-    const last = ag[ag.length - 1].pos; trajInfo = { len, last:[last[0], last[1], 0.1] };
+    let len = 0; for (let i = 1; i < ag.length; i++) { const d = Math.hypot(ag[i].pos[0] - ag[i-1].pos[0], ag[i].pos[1] - ag[i-1].pos[1]); if (d < 1.0) len += d; }
+    // a 7 cm wide band, light pink at the start → strong pink now, drawn over the map (depth test off) so it stays readable in the plan
+    const W2 = 0.035, P = [], C = [], I = [], c0 = new THREE.Color(0xffc4e1), c1 = new THREE.Color(0xff3d9a), cc = new THREE.Color();
+    ag.forEach((n, i) => {
+      const a = ag[Math.max(0, i - 1)].pos, b = ag[Math.min(ag.length - 1, i + 1)].pos, L = Math.hypot(b[0] - a[0], b[1] - a[1]) || 1, tx = (b[0] - a[0]) / L, ty = (b[1] - a[1]) / L;
+      P.push(n.pos[0] - ty * W2, n.pos[1] + tx * W2, 0.06, n.pos[0] + ty * W2, n.pos[1] - tx * W2, 0.06);
+      cc.copy(c0).lerp(c1, i / (ag.length - 1)); C.push(cc.r, cc.g, cc.b, cc.r, cc.g, cc.b);
+      if (i && Math.hypot(n.pos[0] - ag[i - 1].pos[0], n.pos[1] - ag[i - 1].pos[1]) < 1.0) { const k = 2 * i; I.push(k - 2, k - 1, k, k - 1, k + 1, k); }   // a jump (relocalised, new map): a gap, not a line across the room
+    });
+    const pg = new THREE.BufferGeometry(); pg.setAttribute("position", new THREE.BufferAttribute(new Float32Array(P), 3)); pg.setAttribute("color", new THREE.BufferAttribute(new Float32Array(C), 3)); pg.setIndex(I);
+    const path = new THREE.Mesh(pg, new THREE.MeshBasicMaterial({ vertexColors:true, side:THREE.DoubleSide, depthTest:false, depthWrite:false, transparent:true, fog:false })); path.renderOrder = 7; gGraph.add(path);
+    const s0 = ag[0].pos, last = ag[ag.length - 1].pos;
+    for (const [q, r, hex] of [[s0, 0.16, 0xffffff], [s0, 0.12, 0x22c55e], [last, 0.11, 0xff3d9a]]) {   // start: green dot in a white ring; now: pink dot
+      const m = new THREE.Mesh(new THREE.CircleGeometry(r, 28), new THREE.MeshBasicMaterial({ color:hex, depthTest:false, depthWrite:false, transparent:true, fog:false })); m.position.set(q[0], q[1], 0.07); m.renderOrder = 8; gGraph.add(m);
+    }
+    trajInfo = { len, last:[last[0], last[1], 0.1], start:[s0[0], s0[1], 0.1] };
   }
   // rooms in the map (plan slide 7): blue box from the floor to about the ceiling over each room's floor range, teal outline on the
   // floor, orange square at each door. Drawn with "Rooms", with or without the graph layers
@@ -1491,7 +1582,7 @@ function updateLabels() {
     }
     // room boxes: the room name as the robot memory gave it (rooms.rs: "office", "kitchen 2", "room 3" without enough cues)
     if (opt("g_rooms")) for (const r of view.rooms || []) if (r.bbox) put("rb" + r.id, r.name || "room " + r.id, [(r.bbox[0] + r.bbox[2]) / 2, (r.bbox[1] + r.bbox[3]) / 2, monoUni.zhi.value * 0.55], "room");
-    if (trajInfo && opt("g_agents")) put("traj", `${robotLabel()} ${trajInfo.len.toFixed(1)} m`, trajInfo.last, "traj");
+    if (trajInfo && opt("g_agents")) { put("traj", `${robotLabel()} ${trajInfo.len.toFixed(1)} m`, trajInfo.last, "traj"); put("tstart", "start", trajInfo.start, "tstart"); }
     if (opt("c_llabels")) {
       const b = contentBox();
       if (b) putLayer("L0", "3D 지도", [[b.min.x, b.min.y, 0], [b.min.x, b.max.y, 0], [b.max.x, b.min.y, 0], [b.max.x, b.max.y, 0]]);
@@ -1499,10 +1590,15 @@ function updateLabels() {
     }
     const nMax = opt("n_olmax");
     let olist = view.objects.filter(o => objVisible(o) && !o.structural && o.id !== selected && o.id !== hoverId && !find.ids.has(o.id) && (nMax <= 0 || o.state !== "gone"));
-    if (nMax > 0) olist = olist.sort((a, b) => b.extent[0] * b.extent[1] * b.extent[2] - a.extent[0] * a.extent[1] * a.extent[2]).filter((o, i, l) => l.findIndex(q => q.name === o.name) === i).slice(0, nMax);   // one label per name, the largest
+    if (nMax > 0) {   // the largest object of every class first, then the next largest of every class, … (every class gets a label)
+      const by = new Map();
+      for (const o of olist.sort((a, b) => b.extent[0] * b.extent[1] * b.extent[2] - a.extent[0] * a.extent[1] * a.extent[2])) { if (!by.has(o.name)) by.set(o.name, []); by.get(o.name).push(o); }
+      olist = [];
+      for (let i = 0, more = true; more && olist.length < nMax; i++) { more = false; for (const l of by.values()) if (i < l.length && olist.length < nMax) { olist.push(l[i]); more = true; } }
+    }
     if (opt("c_olabels") && !gObj) for (const o of olist) {
       put("o" + o.id, nMax > 0 ? o.name : `${o.name}#${o.id}`, [o.pos[0], o.pos[1], o.pos[2] + o.extent[2] / 2 + 0.1], "obj", true);
-      const e = labelEls.get("o" + o.id); if (e) e.style.setProperty("--c", "#" + new THREE.Color(STATE_COL[o.state] ?? 0xc83cc8).getHexString());
+      const e = labelEls.get("o" + o.id); if (e) e.style.setProperty("--c", "#" + new THREE.Color(o.state === "gone" ? 0x6b7280 : opt("c_cls") ? classCol(o.name) : STATE_COL[o.state] ?? 0xc83cc8).getHexString());
     }
   }
   for (const [k, e] of labelEls) if (!want.has(k)) { e.remove(); labelEls.delete(k); }
@@ -1690,6 +1786,7 @@ function drawHighlight() {
 // ---------------- search ----------------
 // The box asks /api/search (query vector × object pictures, see sgview search.rs); matches get a green outline and a label on the map.
 function flyTo(o) {   // keep the compass direction, look down from at least 40°, stay far enough to see what stands around the object
+  if (planMode) { const off = camera.position.clone().sub(controls.target), target = new THREE.Vector3(o.pos[0], o.pos[1], 0); autoFit = false; camGoal = { pos:target.clone().add(off), target }; invalidate(); return; }   // plan: slide over, same height
   const dir = camera.position.clone().sub(controls.target).normalize(), d = Math.max(2.5, Math.max(...o.extent) * 5);
   if (dir.z < 0.64) { const h = Math.hypot(dir.x, dir.y) || 1; dir.set(dir.x / h * 0.77, dir.y / h * 0.77, 0.64); }
   const target = new THREE.Vector3(...o.pos);
@@ -1707,13 +1804,13 @@ function findShow(r, partial) {   // r.results: letter matches first (score 1, b
     return `<div class="hit${h.id === selected ? " on" : ""}" data-id="${h.id}">${img}<div class="nm"><b>${esc(o.name)}</b> <span>#${h.id} · ${esc(o.state)}</span><div class="bar"><i style="width:${Math.round(h.score / top * 100)}%"></i></div></div>` +
       `<span class="by" title="name: the stored name holds the query · look: the picture matches the query (p ${h.score}, cos ${h.cos})">${h.by}</span><span class="pc">${pct(h.score)}</span></div>`; }).join("");
   $("f_out").style.display = "block";
-  drawHighlight(); invalidate();
+  drawHighlight(); drawClasses(); invalidate();
 }
 function findClear(keepText) {
   find.q = ""; find.hits = []; find.ids = new Set(); find.key = ""; find.seq++;
   if (!keepText) $("f_q").value = "";
   $("f_out").style.display = "none"; $("f_x").style.display = $("f_q").value ? "block" : "none";
-  drawHighlight(); invalidate();
+  drawHighlight(); drawClasses(); invalidate();
 }
 // As it is typed: 150 ms after the last key (not while a Hangul syllable is being composed) the page asks fast=1 first — letters, known
 // words and queries encoded before, answered at once — and shows it; when the server says "pending" it asks again for the full answer
@@ -1783,8 +1880,46 @@ function stageFor(b) {
   floorPad.visible = true; floorPad.position.set(c.x, c.y, Math.min(b.min.z, 0) - 0.03); grid.position.z = Math.min(b.min.z, 0) - 0.05; floorPad.scale.set(s.x * 1.7 + 1, s.y * 1.7 + 1, 1);
 
 }
-// 3/4 view from above (azimuth from the -x/-y corner, ~38° down), distance chosen so the box fills the view
+// Main wall direction of the 2D map, mod 90° (projection profiles): the occupied cells are projected on the two axes of each candidate
+// turn (0–90° in 0.5° steps) and binned (10 cm); straight walls along the axes pile into few bins, so the turn with the largest sum of
+// squared bin counts wins. Texture row y = world y (see paintRows), so the angle is a world angle.
+let planTheta = null;
+function mapTheta() {
+  if (!mapState) return 0;
+  const { w, h, rgba, res, ox, oy } = mapState, X = [], Y = [];
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) { const i = (y * w + x) * 4; if (rgba[i + 3] && rgba[i] <= 90) { X.push(ox + x * res); Y.push(oy + y * res); } }
+  if (X.length < 20) return 0;
+  const R = Math.hypot(w, h) * res, nb = Math.ceil(2 * R / 0.1) + 2, Hu = new Float32Array(nb), Hv = new Float32Array(nb);
+  let best = 0, bv = -1;
+  for (let k = 0; k < 180; k++) {
+    const a = k * Math.PI / 360, c = Math.cos(a), s = Math.sin(a); Hu.fill(0); Hv.fill(0);
+    for (let i = 0; i < X.length; i++) { const x = X[i] - ox, y = Y[i] - oy; Hu[Math.floor((c * x + s * y + R) / 0.1)]++; Hv[Math.floor((-s * x + c * y + R) / 0.1)]++; }
+    let v = 0; for (let i = 0; i < nb; i++) v += Hu[i] * Hu[i] + Hv[i] * Hv[i];
+    if (v > bv) { bv = v; best = a; }
+  }
+  return best;
+}
+// Plan framing: the seen part of the 2D map (else the content box) measured along planTheta and planTheta + 90°; the longer side runs
+// across the screen. The camera sits above its centre, looking down (elevation just under 90°: OrbitControls keeps the azimuth).
+function fitPlan(instant = true) {
+  const th0 = planTheta; planTheta = mapTheta(); if (planTheta !== th0 && view) drawClasses();
+  const th = planTheta, c = Math.cos(th), s = Math.sin(th);
+  let u0 = Infinity, u1 = -Infinity, v0 = Infinity, v1 = -Infinity;
+  const add = (x, y) => { const u = c * x + s * y, v = -s * x + c * y; if (u < u0) u0 = u; if (u > u1) u1 = u; if (v < v0) v0 = v; if (v > v1) v1 = v; };
+  if (mapState) { const { w, h, rgba, res, ox, oy } = mapState; for (let y = 0; y < h; y += 2) for (let x = 0; x < w; x += 2) if (rgba[(y * w + x) * 4 + 3]) add(ox + (x + 0.5) * res, oy + (y + 0.5) * res); }
+  if (u0 === Infinity) { const b = contentBox(); if (!b) return; for (const x of [b.min.x, b.max.x]) for (const y of [b.min.y, b.max.y]) add(x, y); }
+  const uc = (u0 + u1) / 2, vc = (v0 + v1) / 2, cx = c * uc - s * vc, cy = s * uc + c * vc;
+  let Lw = u1 - u0, Lh = v1 - v0, ang = th;
+  if (Lh > Lw) { ang = th + Math.PI / 2; [Lw, Lh] = [Lh, Lw]; }
+  const d = Math.max(Lw / camera.aspect, Lh) * 1.12 / (2 * Math.tan(FOV_PLAN * Math.PI / 360)), az = ang - Math.PI / 2, el = 1.5697;   // screen right = ang
+  const tgt = new THREE.Vector3(cx, cy, 0), pos = new THREE.Vector3(cx + d * Math.cos(el) * Math.cos(az), cy + d * Math.cos(el) * Math.sin(az), d * Math.sin(el));
+  if (instant) { controls.target.copy(tgt); camera.position.copy(pos); controls.update(); camGoal = null; } else camGoal = { pos, target:tgt };
+  invalidate();
+}
+// top = true: the plan view; false: the 3D view — 3/4 view from above (azimuth from the -x/-y corner, ~38° down), distance chosen so the box fills the view
 function fitView(top, instant = true) {
+  if (top !== planMode) { setPlan(top); instant = true; }
+  if (top) { const b = contentBox(); if (b) stageFor(b); fitPlan(instant); return; }
   const b = contentBox(); if (!b) return;
   stageFor(b);
   const c = b.getCenter(new THREE.Vector3()), s = b.getSize(new THREE.Vector3());
@@ -1799,7 +1934,7 @@ function fitView(top, instant = true) {
 let userMoved = false;
 function setDemo(on) { controls.autoRotate = on; $("b_demo").classList.toggle("on", on); invalidate(); }
 function togglePanel(on) { document.body.classList.toggle("panel-open", on); $("b_panel").classList.toggle("on", document.body.classList.contains("panel-open")); }
-$("b_demo").onclick = () => setDemo(!controls.autoRotate);
+$("b_demo").onclick = () => { if (planMode && !controls.autoRotate) fitView(false); setDemo(!controls.autoRotate); };
 // live camera card: the pipeline publishes cam.jpg (half-size colour) for every received frame (15 Hz) while it runs live; next request 30 ms after the last one loads.
 // Each frame loads into a fresh <img> and replaces the shown one only when it has loaded, so a failed request keeps the last frame;
 // a request with no answer in 3 s is dropped (one stuck request stalled the loop for good); the card hides only after 5 failures in a row
@@ -1846,7 +1981,7 @@ addEventListener("keydown", e => {
   if (e.target.tagName === "INPUT" || e.target.tagName === "SELECT" || e.ctrlKey || e.metaKey || e.altKey) return;
   const k = e.key.toLowerCase();
   if (k === "t") fitView(true, false); if (k === "f") fitView(false, false);
-  if (k === "r") setDemo(!controls.autoRotate);
+  if (k === "r") { if (planMode && !controls.autoRotate) fitView(false); setDemo(!controls.autoRotate); }
   if (k === "g") togglePanel();
   if (k === "h") document.body.classList.toggle("ui-off");
   if (k === "escape") select(null);
@@ -1917,9 +2052,9 @@ function applyView(v) {
   Object.assign(prev, { obj:sObj, set:sSet, graph:sGraph, rooms:sRooms, grid:sGrid });
   // the pipeline re-stacked the map (leveling correction, loop closure): new run → refit once if the user has not moved the camera
   const run = view.scene_points && view.scene_points.run;
-  if (viewSeen && run !== prev.run && !userMoved) setTimeout(() => fitView(QS.get("top") === "1", false), 1500);   // after the new map's first nodes arrive
+  if (viewSeen && run !== prev.run && !userMoved) setTimeout(() => fitView(planMode, false), 1500);   // after the new map's first nodes arrive
   prev.run = run;
-  if (!viewSeen) { viewSeen = true; fitView(QS.get("top") === "1");   // ?top=1: start in the Top view
+  if (!viewSeen) { viewSeen = true; fitView(planMode);   // the plan view unless ?view=3d
     const qs = QS.get("sel"); if (qs && objs.has(+qs)) select(+qs); }   // ?sel=<id>: open with an object selected (demos, screenshots)
 }
 
@@ -2124,7 +2259,7 @@ function applyMapDelta(d) {
     if (!whole && !texSub(mapState.tex, t.x, t.y, t.w, t.h, gl.UNSIGNED_BYTE, t.rgba)) whole = true;
   }
   if (whole) mapState.tex.needsUpdate = true;
-  mapState.ver = d.ver;
+  mapState.ver = d.ver; planMapFit();
   if (alignTheta !== 0 || alignState) queueAligned();
   gMap.visible = opt("c_map"); invalidate();
 }
@@ -2319,7 +2454,7 @@ function stepChase(dt) {
   controls.target.lerp(tgt, k); camera.position.lerp(pos, k);
   return controls.target.distanceTo(tgt) > 1e-3 || camera.position.distanceTo(pos) > 1e-3;
 }
-$("c_chase").onchange = () => { autoFit = false; camGoal = null; invalidate(); };
+$("c_chase").onchange = () => { autoFit = false; camGoal = null; if ($("c_chase").checked && planMode) setPlan(false); invalidate(); };
 $("c_blend").onchange = invalidate; $("c_edl").onchange = invalidate; $("n_edl").onchange = invalidate; $("n_edltol").onchange = invalidate;
 // weak GPU (Pi 5 V3D): EDL depth shading stays on (as in v0.8.0: it is what makes the point map read as 3D surfaces; one full-screen pass);
 // the splat-blend pass (point map drawn a second time into a half-float target) stays off there. ?c_blend=1 / ?c_edl=0 override
@@ -2335,7 +2470,7 @@ let followOff = new THREE.Vector3(-0.8, -0.8, 0.55);function stepFollow(dt) {
   return true;
 }
 $("c_follow").onchange = () => {
-  autoFit = false; camGoal = null;
+  autoFit = false; camGoal = null; if ($("c_follow").checked && planMode) setPlan(false);
   if ($("c_follow").checked && robotGrp) { const t = new THREE.Vector3(robotGrp.position.x, robotGrp.position.y, 0.2); camGoal = { pos:t.clone().add(followOff), target:t }; invalidate(); }
 };
 $("j_clear").onclick = clearEE;
@@ -2403,6 +2538,7 @@ let liveGrid = null, firstFit = false;
 // Live framing: the map grows while the robot explores, so the camera follows it (eased flight) until the user takes over.
 let autoFit = true, camGoal = null;
 function fitViewTo(g, instant) {
+  if (planMode) { fitPlan(instant); if (camFromQuery()) camGoal = null; return; }
   const top = graphFloor ? graphFloor.pos[2] + 0.5 : 0;   // the scene graph's floor node stays in view
   const W = g.width * g.resolution, H = g.height * g.resolution, cx = g.origin[0] + W / 2, cy = g.origin[1] + H / 2, R = Math.max(W, H, 6, top * 1.5);
   const goal = { pos:new THREE.Vector3(cx - R * 0.55, cy - R * 0.55, R * 0.5 + 3), target:new THREE.Vector3(cx, cy, Math.max(3, top / 2)) };
@@ -2570,11 +2706,11 @@ async function startLive() {
 // controls
 applyQuality();
 $("c_points").addEventListener("change", () => { pointsAuto = false; });
-for (const id of ["c_points", "c_scene", "n_sop", "n_ssize", "s_pcolor", "n_psize", "c_boxes", "c_struct", "c_gone", "c_ceil"]) $(id).onchange = () => { rebuildScene(); drawObjects(); drawGraph(); };
+for (const id of ["c_points", "c_scene", "n_sop", "n_ssize", "s_pcolor", "n_psize", "c_boxes", "c_cls", "c_struct", "c_gone", "c_ceil"]) $(id).onchange = () => { rebuildScene(); drawObjects(); drawGraph(); };
 for (const id of ["g_on", "g_objs", "g_thumbs", "g_agents", "g_rooms", "g_intra", "g_inter", "n_objz", "n_h"]) $(id).onchange = drawGraph;
 $("c_mono").onchange = () => invalidate();   // a shader uniform (set every frame): no rebuild
 // Show panel (plan slide 7): switches bound to the same settings as the panel checkboxes
-const SHOW = [["3D map", "c_scene"], ["Walls", "c_walls"], ["2D map", "c_map"], ["Rooms", "g_rooms"], ["Labels", "c_labels"], ["Scene graph", "g_on"], ["Hide ceilings", "c_ceil", true]];
+const SHOW = [["3D map", "c_scene"], ["Objects", "c_cls"], ["Walls", "c_walls"], ["2D map", "c_map"], ["Rooms", "g_rooms"], ["Labels", "c_labels"], ["Scene graph", "g_on"], ["Hide ceilings", "c_ceil", true]];
 function syncShow() { for (const l of $("show").querySelectorAll("label")) l.lastChild.classList.toggle("on", $(l.dataset.id).checked !== (l.dataset.inv === "1")); }
 $("show").innerHTML = '<div class="hd">Show</div>' + SHOW.map(([t, id, inv]) => `<label data-id="${id}" data-inv="${inv ? 1 : 0}">${t}<span class="sw"></span></label>`).join("");
 for (const l of $("show").querySelectorAll("label")) l.onclick = e => { e.preventDefault(); const c = $(l.dataset.id); c.checked = !c.checked; c.dispatchEvent(new Event("change")); syncShow(); invalidate(); };
@@ -2619,10 +2755,19 @@ function frame() {
   if (!needsRender) return;
   needsRender = false;
   const tr = performance.now();
-  { const d = camera.position.distanceTo(controls.target); scene.fog.near = d * 0.6; scene.fog.far = d * 2.2; }   // fog follows the viewing distance: the focus stays clear at any zoom
+  { const d = camera.position.distanceTo(controls.target);
+    if (planMode) {   // plan: no fog; near/far hug the scene (the camera is far away: keeps the depth precision EDL needs)
+      scene.fog.near = 1e5; scene.fog.far = 2e5;
+      const n = Math.max(0.05, d * 0.3); if (camera.near !== n) { camera.near = n; camera.far = d * 3 + 50; camera.updateProjectionMatrix(); }
+    } else {
+      scene.fog.near = d * 0.6; scene.fog.far = d * 2.2;   // fog follows the viewing distance: the focus stays clear at any zoom
+      if (camera.near !== 0.05) { camera.near = 0.05; camera.far = 500; camera.updateProjectionMatrix(); }
+    }
+  }
+  gMap.visible = opt("c_map") || planMode; grid.visible = !planMode; if (planMode) floorPad.visible = false;   // plan: the 2D map is the floor (white, walls black) on the light page
   monoUni.on.value = opt("c_mono") ? 1 : 0; monoUni.zhi.value = camTop > -1e8 ? Math.max(2.0, camTop + 1.2) : 2.5;   // map shade: floor (z 0) → about the ceiling (highest camera + 1.2 m)
-  monoUni.ceil.value = opt("c_ceil") || !(camTop > -1e8) ? 1e9 : camTop + 0.3;   // chunked map: same ceiling cut as the octree
-  { const t = opt("c_mono") ? "3D points, low to high above the floor" : "3D map (camera colour)"; if ($("lg_pt").textContent !== t) $("lg_pt").textContent = t; }
+  monoUni.ceil.value = planMode ? PLAN_BAND[1] : opt("c_ceil") || !(camTop > -1e8) ? 1e9 : camTop + 0.3;   // chunked map: same ceiling cut as the octree
+  monoUni.floor.value = planMode ? PLAN_BAND[0] : -1e9;
   updatePointScale(); octUpdate(); renderFrame(); updateLabels();
   perf.frames++; perf.renderMs += performance.now() - tr;
   met.frames++; met.rms += performance.now() - tr;
