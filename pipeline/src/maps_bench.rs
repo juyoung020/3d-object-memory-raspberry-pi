@@ -57,6 +57,7 @@ fn bench_memory() {
             let c = [c[0] + (r.f() - 0.5) * jit, c[1] + (r.f() - 0.5) * jit, c[2] + (r.f() - 0.5) * jit];
             let pts = box_pts(r, c, s, 2500, col);
             t += 0.07;
+            m.n_seg += 1;
             m.update("object", 0.9, &pts, 1.0, t, 1, crop, None)
         };
         for k in 0..3 * n {
