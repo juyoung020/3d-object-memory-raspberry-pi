@@ -103,7 +103,7 @@ fn args(v: &common::cli::Argv) -> Args {
         save_every: get("--save-every").map_or(0.0, |s| s.parse().unwrap()),
         serve_exit: v.flag("--serve-exit"),
         no_drop: v.flag("--no-drop"),
-        scene_vox: get("--scene-vox").map_or(0.02, |s| s.parse().unwrap()),
+        scene_vox: get("--scene-vox").map_or(0.01, |s| s.parse().unwrap()),
         max_depth: get("--max-depth").map_or(4.0, |s| s.parse().unwrap()),
         scene_step: get("--scene-step").map_or(4, |s| s.parse().unwrap()),
         pts_depth: get("--pts-depth").map_or(4.0, |s| s.parse().unwrap()),
