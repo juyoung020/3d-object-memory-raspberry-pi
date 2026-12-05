@@ -59,7 +59,7 @@ struct Args {
     max_depth: f64,
     scene_step: usize, // 3D 지도에 쓸 화소 간격
     pts_depth: f64,    // --pts-depth M: 점 지도에 넣을 최대 깊이(멀수록 깊이 잡음이 커 표면이 두꺼워짐)
-    pts_obs: u8,       // --pts-obs N: 고운 칸이 점이 되려면 키프레임 N 장 이상에서 보여야(한두 번 맞은 잡음 점을 거름)
+    pts_obs: u8,       // --pts-obs N: TSDF 칸이 표면 점이 되려면 표면 띠 안에서 N 장 이상 보여야(한두 번 맞은 잡음 점을 거름)
     stream: Option<String>, // --stream <파일|->: 녹화·파이프로 받는 장면 스트림(위치·컬러·깊이). --slam 이면 "--slam"
     slam: Option<slam::app::Args>, // --slam "<위치 인자>": 같은 프로세스에서 위치 프로그램을 돌림(장면은 메모리 큐로)
     rebuild_every: f64,     // --rebuild-every S: 지도 노드가 움직이면(루프 클로저) S 초에 한 번까지 보관한 장면을 고친 위치로 다시 쌓음(0 = 끝에만)
@@ -1619,7 +1619,7 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
             if let (Some(p), true) = (pw.as_mut(), map_ok) {
                 // 깊이·사진은 이 뒤 본 스레드가 쓰지 않으므로 복사 없이 넘김
                 let rgb_pts = std::mem::take(&mut *rgb);
-                p.frame(nkf, r, pwc, std::mem::take(&mut *depth), rgb_pts, w, h, keep, behind);
+                p.frame(r, pwc, std::mem::take(&mut *depth), rgb_pts, w, h, keep, behind);
             } else if let (Some(p), true) = (pw.as_mut(), looking_up && leveled && !no_map) {
                 // 위를 보는 장면: 지도에는 안 넣고 천장 높이 찾기에만(천장 면은 위를 볼 때 가장 잘 보임 → 정한 높이 위 점은 모든 장면에서 잘림)
                 let rgb_pts = std::mem::take(&mut *rgb);
@@ -2432,23 +2432,23 @@ fn above_ceil(pl: &Plane, p: &V3) -> bool {
     dot(&pl.0, p) - pl.1 > -CEIL_CUT_M
 }
 
-/// 점 격자 → 청크 점 지도(카메라 좌표 그대로 넘기면 청크가 자기 기준 자세 좌표로 바꿔 담음). 천장 위 점은 빼고 넣는다.
+/// 점 격자 → 청크 점 지도(격자를 그대로 넘기면 청크가 자기 기준 자세 좌표의 TSDF 에 녹임). 천장 위 화소는 깊이를 지우고 넣는다.
 /// to_map 이 거짓이면 천장 찾기 · 자르기만(위를 보는 장면)
 #[allow(clippy::too_many_arguments)]
-fn chunk_points(k: [f64; 4], g: &PtsGrid, r: &M3, pwc: &V3, cm: &mut chunks::ChunkMap, kf: u32, seq: Option<u64>, ceil: &mut Ceil, to_map: bool) {
+fn chunk_points(k: [f64; 4], g: &PtsGrid, r: &M3, pwc: &V3, cm: &mut chunks::ChunkMap, seq: Option<u64>, ceil: &mut Ceil, to_map: bool) {
     let [fx, fy, cx, cy] = k;
     let ax: Vec<f64> = (0..g.gw).map(|gx| ((g.off[0] + gx * g.step) as f64 - cx) / fx).collect();
     // 지도 높이 = r 셋째 줄 · 카메라 점 + 카메라 높이
-    let pts: Vec<(V3, [u8; 3], f32)> = (0..g.gh).flat_map(|gy| {
+    let pts: Vec<(usize, V3)> = (0..g.gh).flat_map(|gy| {
         let ay = ((g.off[1] + gy * g.step) as f64 - cy) / fy;
         let ax = &ax;
         (0..g.gw).filter_map(move |gx| {
             let i = gy * g.gw + gx;
             let z = g.d[i] as f64;
-            (z > 0.0).then(|| ([ax[gx] * z, ay * z, z], [g.rgb[i * 3], g.rgb[i * 3 + 1], g.rgb[i * 3 + 2]], z as f32))
+            (z > 0.0).then(|| (i, [ax[gx] * z, ay * z, z]))
         })
     }).collect();
-    let ws: Vec<V3> = pts.iter().map(|p| add(&mv(r, &p.0), pwc)).collect();
+    let ws: Vec<V3> = pts.iter().map(|p| add(&mv(r, &p.1), pwc)).collect();
     let locked = ceil.observe(pwc, &ws);
     let top = ceil.z.map(|z| z.0);
     if locked {
@@ -2458,7 +2458,15 @@ fn chunk_points(k: [f64; 4], g: &PtsGrid, r: &M3, pwc: &V3, cm: &mut chunks::Chu
     if !to_map {
         return;
     }
-    cm.add(kf, seq, r, pwc, pts.into_iter().zip(ws).filter(|(_, w)| top.is_none_or(|pl| !above_ceil(&pl, w))).map(|(p, _)| p));
+    let mut d = g.d.clone();
+    if let Some(pl) = top {
+        for ((i, _), w) in pts.iter().zip(&ws) {
+            if above_ceil(&pl, w) {
+                d[*i] = 0.0;
+            }
+        }
+    }
+    cm.add(seq, r, pwc, &chunks::Frame { k, step: g.step, off: g.off, gw: g.gw, gh: g.gh, d: &d, rgb: &g.rgb });
 }
 
 /// 장면 버퍼를 쥔 채 쓰다가 버려질 때 카메라 입력에 돌려줌(Deref 로 안의 값을 그대로 씀)
@@ -2547,7 +2555,7 @@ impl PtsWorker {
     /// 많이 밀리면 줄이 줄 때까지 기다린다. 직전에 다 넣은 장면과 거의 같은 자리에서 본 장면도 점 격자 일부만(어긋남을 돌려 가며):
     /// 칸마다 본 횟수는 쌓이고 넣기는 1/PTS_SUB²
     #[allow(clippy::too_many_arguments)]
-    fn frame(&mut self, kf: u32, r: M3, pwc: V3, depth: Depth, rgb: Vec<u8>, w: usize, h: usize, keep: Option<std::sync::Arc<kfstore::Kf>>, thin: bool) {
+    fn frame(&mut self, r: M3, pwc: V3, depth: Depth, rgb: Vec<u8>, w: usize, h: usize, keep: Option<std::sync::Arc<kfstore::Kf>>, thin: bool) {
         let late = !self.wait && self.lane.pending() as usize >= PTS_QUEUE;
         if late {
             self.dropped += 1; // 밀려 일부만 넣은 장면 수
@@ -2575,7 +2583,7 @@ impl PtsWorker {
                 let _ = z.pts.set(Some(g.pack()));
             }
             let c1 = Instant::now();
-            chunk_points(s.k, &g, &r, &pwc, &mut s.chunks, kf, seq, &mut s.ceil, true);
+            chunk_points(s.k, &g, &r, &pwc, &mut s.chunks, seq, &mut s.ceil, true);
             (s.t_grid, s.t_add, s.nf) = (s.t_grid + (c1 - c0).as_secs_f64(), s.t_add + c1.elapsed().as_secs_f64(), s.nf + 1);
             out::slow(c0);
         });
@@ -2589,7 +2597,7 @@ impl PtsWorker {
         self.lane.push(move |s: &mut PtsSt| {
             let g = pts_grid(&s.a, s.k, &depth, &rgb, w, h, None);
             give_back(rgb, depth);
-            chunk_points(s.k, &g, &r, &pwc, &mut s.chunks, 0, None, &mut s.ceil, false);
+            chunk_points(s.k, &g, &r, &pwc, &mut s.chunks, None, &mut s.ceil, false);
         });
     }
     /// 맡아 둘 장면: 점 격자만 만들어 붙이게 넘김
@@ -2621,7 +2629,7 @@ impl PtsWorker {
                     continue;
                 }
                 if let Some(g) = kf.pts_wait().as_ref().map(PtsGrid::from_z) {
-                    chunk_points(s.k, &g, r, p, cm, 0x8000_0000 | kf.seq as u32, Some(kf.seq), ceil, true);
+                    chunk_points(s.k, &g, r, p, cm, Some(kf.seq), ceil, true);
                 }
             }
         });
@@ -2660,7 +2668,7 @@ impl PtsWorker {
                 common::info!("점 줄: 장면 {} 개, 점 고르기 {:.1} ms/장 + 지도 넣기 {:.1} ms/장, 청크 쓰기 합 {:.2} 초", s.nf, s.t_grid / n * 1e3, s.t_add / n * 1e3, s.t_write);
             }
             let cm = &s.chunks;
-            common::info!("점 지도: 청크 {} 개 · 점 {} · {:.1} MB, 이미 점이 있어 건너뛴 새 점 {} · 자세 고친 뒤 겹쳐 뺀 점 {}, 자세 고침 {} 번 합 {:.1} ms", cm.write_count(), cm.n_points(), cm.bytes() as f64 / 1048576.0, cm.n_dup, cm.n_dedup, cm.n_repose, cm.t_repose * 1e3);
+            common::info!("점 지도: 청크 {} 개 · 점 {} · {:.1} MB(쌓는 청크 TSDF 가장 클 때 {:.1} MB), 앞 청크 점과 겹쳐 뺀 표면 점 {}, 자세 고침 {} 번 합 {:.1} ms", cm.write_count(), cm.n_points(), cm.bytes() as f64 / 1048576.0, cm.tsdf_peak as f64 / 1048576.0, cm.n_dup(), cm.n_repose, cm.t_repose * 1e3);
             (cm.n_points(), cm.bytes() as f64 / 1048576.0)
         });
         (n, mb, self.json())
