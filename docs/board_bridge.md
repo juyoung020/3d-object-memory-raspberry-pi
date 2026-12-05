@@ -8,7 +8,7 @@ cargo build --release --no-default-features --features dxrt,rtabmap      # targe
 # 포팅판(Rust) 위치 추적으로: --features dxrt
 
 # 실시간: D435 → 위치 추적 → 물체 기억(NPU 분할) → 뷰어(:8091), 한 프로세스
-# 기본 모델: ~/models/objectsam-416_640.dxnn(분할) + siglip2-vision_npu.dxnn(이름) + vocab/indoor.voc, 검색 글 인코더 ~/models/siglip2(text_model_fp16.onnx 가중치를 Rust 로, scripts/board_run.sh 와 같음)
+# 기본 모델: ~/models/objectsam-416_640.dxnn(분할) + siglip2-vision_npu.dxnn(이름) + vocab/indoor.voc, 검색 글 인코더 ~/models/siglip2(text_model_fp16.onnx 가중치를 Rust 로). scripts/board_run.sh 는 분할을 yolo26-s-seg_640x640.dxnn 으로 돌림
 target/release/ondevice --slam "--realsense --config docs/rtabmap_pi.ini --send-every 2" \
     --every 1 --live 1 --max-depth 3.5 --out data/memory/live --serve "8091 --bind 0.0.0.0"
 ```
@@ -51,6 +51,7 @@ bash scripts/cross_board.sh kau@192.168.219.101 ondevice-cross -- --help   # 보
 - 설정: `docs/rtabmap_orig.ini`(빌드에 넣음) ← 명령줄 `--Group/Name 값`. [rtabmap_tuning.md](rtabmap_tuning.md) "추천"(F2F, 특징 400, GFTT/BRIEF, GTSAM).
 - 원본 라이브러리(보드, 소스 `~/src`, 빌드 `~/build`, 설치 `~/opt`): OpenCV 4.10 + contrib(`~/opt/opencv`) · GTSAM(`~/opt/gtsam`) · RTAB-Map 0.24.2(`~/opt/rtabmap_a76`, `-mcpu=cortex-a76`, `WITH_GTSAM=ON`, `WITH_QT=OFF`). 다른 폴더면 `RTABMAP_DIR` · `OPENCV_DIR`.
 - 실행 파일은 rpath 로 이 두 폴더를 먼저 찾는다(`pipeline/build.rs`): 시스템 OpenCV 와 이름이 같아서. 큰 C++ 빌드는 라이브를 끄고 `-j2`(라이브와 함께 `-j3` 이면 전원이 꺼짐).
+- PC(WSL) 재생을 보드와 같게: OpenCV 4.10.0 + contrib 의 `xfeatures2d`(BRIEF)만 넣어 `~/opt/opencv410` 에, RTAB-Map 0.24.2 를 그 OpenCV 와 시스템 GTSAM 으로 `~/opt/rtabmap_brief` 에 빌드하고 `RTABMAP_DIR` · `OPENCV_DIR` 로 가리킨다. 실행은 `LD_LIBRARY_PATH=~/opt/opencv410/lib`(RTAB-Map 라이브러리가 그 OpenCV 를 찾게). Ubuntu 패키지 OpenCV 4.6 은 `xfeatures2d` 가 없어 RTAB-Map 이 GFTT/ORB 로 바꿔 돌았고, 보드 녹화 demo1205 재생이 처음부터 보드와 달랐다. 바꾼 뒤에는 44 초(첫 붙이기 판정)까지 장면마다 특징 수가 보드 실시간과 같다.
 
 ## RTAB-Map 설정 값
 
