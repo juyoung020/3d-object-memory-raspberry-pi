@@ -2943,6 +2943,10 @@ fn write_view(dir: &Path, grid: &Grid, mem: &mut Memory, view: &mut ViewWorker, 
         if embed::structure(o.id) == Some("ceiling") {
             continue;
         }
+        // 두 번 이하로 본 물체는 기억에만 두고 화면에는 세 번째로 볼 때부터(한 번 스친 잘못된 검출이 이름표로 뜨지 않게: demo1205 재생의 tie · mouse 0.39–0.45 점 1 회)
+        if o.n_obs <= 2 {
+            continue;
+        }
         // 이름 없는 분할 모델이 자른 벽 · 바닥 · 천장 면: 구조물 판정 표가 구조물로 본 물체(뷰어가 따로 끄고 켬)
         let structural = o.name == "object" && embed::structure(o.id).is_some();
         let mut e = json!({"id": o.id, "name": look.as_ref().map_or(&o.name, |l| &l.0), "seg_name": o.name, "state": o.state, "pos": o.pos, "first_pos": o.first_pos, "extent": o.extent,

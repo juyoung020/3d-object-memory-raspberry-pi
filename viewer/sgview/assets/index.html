@@ -1917,6 +1917,7 @@ function fitPlan(instant = true) {
   const uc = (u0 + u1) / 2, vc = (v0 + v1) / 2, cx = c * uc - s * vc, cy = s * uc + c * vc;
   let Lw = u1 - u0, Lh = v1 - v0, ang = th;
   if (Lh > Lw) { ang = th + Math.PI / 2; [Lw, Lh] = [Lh, Lw]; }
+  Lw = Math.max(Lw, 3); Lh = Math.max(Lh, 2);   // at least 3 m × 2 m: a first map of one desk (0.6 m) zoomed 1 cm points into 20 px squares and the camera cone across the screen
   const d = Math.max(Lw / camera.aspect, Lh) * 1.12 / (2 * Math.tan(FOV_PLAN * Math.PI / 360)), az = ang - Math.PI / 2, el = 1.5697;   // screen right = ang
   const tgt = new THREE.Vector3(cx, cy, 0), pos = new THREE.Vector3(cx + d * Math.cos(el) * Math.cos(az), cy + d * Math.cos(el) * Math.sin(az), d * Math.sin(el));
   if (instant) { controls.target.copy(tgt); camera.position.copy(pos); controls.update(); camGoal = null; } else camGoal = { pos, target:tgt };

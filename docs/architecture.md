@@ -31,6 +31,8 @@ RealSense D435 (컬러 + 깊이, 640×480@15)
 - 스레드는 처리 루프 하나 + IMU 읽기 하나(IMU 모드) + 작업 풀(`--pool N`, 기본 3)뿐이다. 루프는 epoll 하나에 카메라 장치 fd · 뷰어 소켓 · 깨우개(NPU 끝 · 풀 일 끝 · IMU 표본 · 뷰어 버튼)를 걸고 잠들었다가 준비된 일을 한다. 배치(`--threads`): 루프는 본 스레드 역할(nice · 코어), 풀은 점 역할 코어(nice 0, 긴 줄 일은 그 일 동안만 nice 10). 구조 · 넘김 · 복사 표는 [threads_npu.md](threads_npu.md).
 - PC 빌드의 ONNX Runtime 환경은 프로세스에 하나(`common::ort`): 분할 · 사진 벡터 세션이 함께 쓴다. 보드 빌드는 ONNX Runtime 없이 NPU(DXRT)만 쓰고, 뷰어 검색 글 인코더는 Rust 로 직접 계산한다.
 - 뷰어 서버는 이 프로세스가 만든 파일을 메모리에서 보낸다(`sgview::memfs`, view 는 `sgview::live`). 디스크에서 읽는 것은 따로 띄운 뷰어(`ondevice view`)뿐이다.
+- `view.json` 물체 목록은 세 번 넘게 본 물체만 싣는다(두 번 이하로 본 물체는 기억에만 두고, 약한 물체 지우기가 3 초 · 분할 8 장 뒤 지움): 한 번 스친 잘못된 YOLO 검출(demo1205 재생의 tie · mouse, 점수 0.39–0.45)이 이름표로 뜨지 않는다.
+- 뷰어 Plan 은 2D 지도 범위에 맞추되 적어도 3 m × 2 m 를 보인다(책상 하나 0.6 m 로 시작하면 1 cm 점이 20 화소 네모로 커지고 카메라 원뿔이 화면을 가로질렀음, `docs/results/viewer_plan_start.png`).
 - 처리가 0.2 s 넘게 밀리면 쌓인 장면을 건너뛰고 최신 장면부터 처리한다. 그래프 블록은 버리지 않는다(`--no-drop` 이면 모두 처리).
 - 분할 모델은 공통 인터페이스(`Segmenter`)로, 모델 파일이 `.onnx` 면 PC(ONNX Runtime), `.dxnn` 이면 보드 NPU(DXRT C API)에서 돈다.
 - 분할은 루프가 장면을 전처리해 NPU 에 바로 올리고(DXRT 비동기 실행, 결과는 받을 버퍼에 바로) 끝 알림(`--npu-wake thread` 기다림 스레드 · `callback` DXRT 콜백)이 루프를 깨우면 올린 순서대로 마스크 해독 · 물체 기억까지 한다. 보드 NPU 에는 장면을 `--npu-jobs` 장까지 함께 올리고 장면 순서는 그대로다. NPU 호출 단계는 [threads_npu.md](threads_npu.md).
