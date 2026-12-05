@@ -118,6 +118,12 @@ struct Rtab {
     double join_win = 30.0, join_m = 0.2, join_deg = 5.0;
     float join_inl = 250.f, join_inl_lo = 180.f;
     int join_n = 3, join_n_lo = 6;
+    // 깊이 확인: 맡은 조각을 믿는 지도에 붙이는 루프 · 같은 조각 안에서 지금 위치를 0.1 m · 5° 넘게 옮기는 루프는, 두 노드 깊이 점구름을 루프 옮김에서 시작해
+    // ICP 로 맞춘 결과가 루프 옮김과 geo_m · geo_deg 안이고 ICP 맞은 비율이 geo_inl 넘을 때만 받음(확인 못 하면 받지 않음).
+    // demo1205(손으로 흔든 책상, 4 번씩 재생): 확인 없이 2 번이 이중 지도(다시 본 쌍 24–29 % 가 20 cm 넘게 어긋남), 확인하면 4 번 모두 0 %.
+    // 트롤리 · 강의실 녹화는 결과 같음(docs/pose_issues.md "깊이로 루프 확인")
+    double geo_m = 0.05, geo_deg = 3.0;
+    float geo_inl = 0.4f;
     // 깊이 다리 한 단계가 이 속도(m/s · °/s)를 넘게 옮기면 잘못 맞춘 것으로 보고 잇지 않음
     double br_v = 1.5, br_w = 180.0;
     double gap_wait = 0.3;    // 장면 사이가 이 시간(초)을 넘게 빈 뒤(녹화 빈틈) 놓치면 기다리지 않고 바로 새 지도(지도 전체 루프 클로저로 찾음)
@@ -155,6 +161,7 @@ struct Rtab {
     std::map<int, long> held_nodes;       // 맡아 둔 노드 id → 그 노드를 기준으로 맡긴 장면 수
     std::deque<JoinHyp> hyps;             // 맡은 조각 → 믿는 지도 가설(맡은 좌표가 지도 보정으로 바뀌면 같이 옮김)
     std::map<int, std::pair<double, double>> br_nodes;  // 깊이 다리 뒤 첫 노드 id → 다리 불확실성(m, °): 루프 문턱이 그만큼 더 받아 줌
+    std::map<int, LaserScan> node_scans;  // 지도 노드 id → 깊이 점구름(몸체 축, depth_scan): 루프를 깊이로 확인
     std::pair<double, double> br_sig{0, 0};
     bool br_sig_pending = false;
     std::vector<Node> upd;                // 이번 장면의 그래프 블록(새로 생기거나 움직인 노드)
@@ -196,6 +203,7 @@ struct Rtab {
         sent_nodes.clear();
         hyps.clear();
         br_nodes.clear();
+        node_scans.clear();
         br_sig_pending = false;
         held_nodes.clear();
         upd.clear();
@@ -687,6 +695,7 @@ int rtab_step(void* h, const uint8_t* color, int is_rgb, const uint16_t* depth_m
             if (C0.isNull()) C0 = Transform::getIdentity();
             r.rtabmap.process(data, pose, r.cov_acc.empty() || new_map ? info.reg.covariance : r.cov_acc, e.velocity());
             if (data.id() > 0) r.cov_acc = cv::Mat();
+            if (data.id() > 0 && r.rtabmap.getLastLocationId() > 0) r.node_scans[r.rtabmap.getLastLocationId()] = depth_scan(depth, model);
             if (data.id() > 0 && r.br_sig_pending && r.rtabmap.getLastLocationId() > 0) {
                 r.br_nodes[r.rtabmap.getLastLocationId()] = r.br_sig;
                 r.br_sig_pending = false;
@@ -710,6 +719,7 @@ int rtab_step(void* h, const uint8_t* color, int is_rgb, const uint16_t* depth_m
                     //  맡은 조각을 믿는 지도에 붙임: 짧게(gap_join 초 안) 놓친 조각이고 옮김이 0.5 m · 15° 안일 때만(오래 놓쳤으면 임시 위치를 몰라 맞는지 알 수 없음)
                     //  믿는 지도에 다른 맡은 조각을 끌어옴: 그 조각을 연 놓침을 모르므로 받지 않음
                     //  맡은 조각끼리: 받음(둘 다 계속 맡아 둠)
+                    //  위 둘째 · 첫째(옮김이 0.1 m · 5° 넘을 때)는 깊이 확인(geo_*)도 맞아야 받음
                     const bool same = lp0.count(to) > 0;
                     const bool join = !r.anchored && r.rtabmap.getLocalOptimizedPoses().count(r.good_id);
                     double path = 0;
@@ -727,6 +737,30 @@ int rtab_step(void* h, const uint8_t* color, int is_rgb, const uint16_t* depth_m
                     for (auto it = r.br_nodes.upper_bound(to); same && it != r.br_nodes.end() && it->first <= cur; ++it, ++nb) em += 2 * it->second.first, ed += 3 * it->second.second;
                     // 같은 옮김 가설: 맞은 점이 많은 루프마다 지도 보정 바뀜 X 를 모아 두고, 같은 종류의 최근 것부터 지금 위치에서 견줘 연이어 맞는 수를 셈
                     const float inl = st(Statistics::kLoopVisual_inliers());
+                    // 깊이 확인: 루프 옮김에서 시작해 두 노드 깊이 점구름을 ICP 로 맞춰, 사진 특징이 말한 옮김과 얼마나 다른지
+                    double vm = -1, vd = -1;
+                    float vinl = 0;
+                    {
+                        const Signature* sc = r.rtabmap.getMemory()->getSignature(cur);
+                        auto a = r.node_scans.find(cur), b = r.node_scans.find(to);
+                        if (sc && a != r.node_scans.end() && b != r.node_scans.end()) {
+                            auto li = sc->getLinks().find(to);
+                            if (li != sc->getLinks().end()) {
+                                SensorData fa, fb;
+                                fa.setLaserScan(a->second);
+                                fb.setLaserScan(b->second);
+                                RegistrationInfo ri;
+                                const Transform G = li->second.transform();
+                                const Transform T = r.icp->computeTransformation(fa, fb, G, &ri);
+                                if (!T.isNull()) {
+                                    const Transform D = G.inverse() * T;
+                                    vm = D.getNorm(), vd = rot_deg(D), vinl = ri.icpInliersRatio;
+                                }
+                            }
+                        }
+                    }
+                    const bool geo = vm >= 0 && vm <= r.geo_m && vd <= r.geo_deg && vinl >= r.geo_inl;
+                    const bool need_geo = join || (same && (dm > 0.1 || dd > 5));
                     const bool hyp = same || join;
                     int n_agree = 0, n_hi = 0;
                     if (hyp && inl >= r.join_inl_lo) {
@@ -742,16 +776,17 @@ int rtab_step(void* h, const uint8_t* color, int is_rgb, const uint16_t* depth_m
                         }
                     }
                     const bool consensus = n_hi >= r.join_n || (n_agree >= r.join_n_lo && (same || r.held_gap <= r.gap_agree));
-                    const bool ok = same ? ((dm <= 0.3 + 0.05 * path + em && dd <= 10 + 0.5 * path + ed) || consensus)
-                                  : join ? ((r.held_gap <= r.gap_join && dm <= 0.5 && dd <= 15) || consensus)
-                                         : !r.anchored;
+                    const bool ok = (!need_geo || geo) && (same ? ((dm <= 0.3 + 0.05 * path + em && dd <= 10 + 0.5 * path + ed) || consensus)
+                                                          : join ? ((r.held_gap <= r.gap_join && dm <= 0.5 && dd <= 15) || consensus)
+                                                                 : !r.anchored);
                     if (consensus) r.hyps.clear();
                     const Signature* sa = r.rtabmap.getMemory()->getSignature(to);
-                    std::fprintf(stderr, "slam: %s %d(%.1f s) → %d(%.1f s), 맞은 점 %.0f, 지금 위치 옮김 %.2f m · %.1f°, %s %.1f%s%s → %s\n",
+                    std::fprintf(stderr, "slam: %s %d(%.1f s) → %d(%.1f s), 맞은 점 %.0f, 지금 위치 옮김 %.2f m · %.1f°, %s %.1f%s%s%s → %s\n",
                                  loop ? "루프" : "근처 링크", to, sa ? sa->getStamp() - r.t_first : 0.0, cur, t - r.t_first, st(Statistics::kLoopVisual_inliers()), dm, dd,
                                  same ? "같은 조각, 지나온 길(m)" : join ? "맡은 조각 붙이기, 놓침(초)" : r.anchored ? "믿는 지도에 맡은 조각 끌어오기" : "맡은 조각끼리",
                                  same ? path : join ? r.held_gap : 0.0, nb ? uFormat(", 깊이 다리 %d 번(+%.2f m · %.0f°)", nb, em, ed).c_str() : "",
                                  hyp ? uFormat(", 같은 옮김 연이어 %d 개%s", n_agree, consensus ? "(여럿이 같은 옮김 → 받음)" : "").c_str() : "",
+                                 vm >= 0 ? uFormat(", 깊이 확인 %.2f m · %.1f° · 맞은 비율 %.2f%s", vm, vd, vinl, geo ? "" : "(어긋남)").c_str() : ", 깊이 확인 못 함",
                                  ok ? "받음" : "되돌림");
                     if (!ok) {
                         // 이번 노드에 붙은 루프 · 근처 링크를 지우고 그래프 · 지도 보정을 갱신 전으로(이번 노드는 이웃 링크로 이어 붙임).
