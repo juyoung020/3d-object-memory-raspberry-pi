@@ -59,7 +59,7 @@ struct Args {
     max_depth: f64,
     scene_step: usize, // 3D 지도에 쓸 화소 간격
     pts_depth: f64,    // --pts-depth M: 점 지도에 넣을 최대 깊이(멀수록 깊이 잡음이 커 표면이 두꺼워짐)
-    pts_obs: u8,       // --pts-obs N: TSDF 칸이 표면 점이 되려면 표면 띠 안에서 N 장 이상 보여야(한두 번 맞은 잡음 점을 거름)
+    pts_obs: u8,       // --pts-obs N(기본 2): TSDF 칸이 표면 점이 되려면 표면 띠 안에서 N 장 이상 보여야(한 번 맞은 잡음 점을 거름: demo1205 모니터 앞 흰 방울)
     stream: Option<String>, // --stream <파일|->: 녹화·파이프로 받는 장면 스트림(위치·컬러·깊이). --slam 이면 "--slam"
     slam: Option<slam::app::Args>, // --slam "<위치 인자>": 같은 프로세스에서 위치 프로그램을 돌림(장면은 메모리 큐로)
     rebuild_every: f64,     // --rebuild-every S: 지도 노드가 움직이면(루프 클로저) S 초에 한 번까지 보관한 장면을 고친 위치로 다시 쌓음(0 = 끝에만)
@@ -107,7 +107,7 @@ fn args(v: &common::cli::Argv) -> Args {
         max_depth: get("--max-depth").map_or(4.0, |s| s.parse().unwrap()),
         scene_step: get("--scene-step").map_or(4, |s| s.parse().unwrap()),
         pts_depth: get("--pts-depth").map_or(4.0, |s| s.parse().unwrap()),
-        pts_obs: get("--pts-obs").map_or(1, |s| s.parse().unwrap()),
+        pts_obs: get("--pts-obs").map_or(2, |s| s.parse().unwrap()),
         // --slam "<slam_bridge 인자>": 위치 프로그램을 이 프로세스 안에서 돌려 장면을 메모리로 받음(스트림 입력과 같은 경로, 이름만 "--slam")
         stream: get("--stream").or_else(|| get("--slam").map(|_| "--slam".into())),
         slam: v.group("--slam").map(|g| {

@@ -255,7 +255,7 @@ let quality = QS.get("quality") || "high";   // normal quality by default on eve
 function applyQuality() {
   renderer.setPixelRatio(quality === "high" ? Math.min(devicePixelRatio, 2) : 1);
   const b = $("b_q"); if (b) { b.textContent = quality === "high" ? "High" : "Low"; b.title = "Rendering quality (GPU: " + (GPU_NAME || "unknown") + ")"; }
-  try { octQuality(octMat); } catch (e) {}   // point map not set up yet
+  try { octQuality(octMat); subMat(); } catch (e) {}   // point map not set up yet
   if (typeof resize === "function") { resize(); invalidate(); }
 }
 renderer.setPixelRatio(quality === "high" ? Math.min(devicePixelRatio, 2) : 1);
@@ -324,7 +324,8 @@ edl.scene.add(new THREE.Mesh(new THREE.PlaneGeometry(2, 2), edl.mat));
 // centre) for every splat fragment within a small depth band behind the nearest surface; the final pass divides. Kinect depth noise
 // then reads as one smooth surface instead of overlapping discs. Needs float colour targets; Low skips it (one pass, Pi 5).
 const canBlend = () => !!(renderer.capabilities.isWebGL2 ? renderer.extensions.get("EXT_color_buffer_float") : renderer.extensions.get("EXT_color_buffer_half_float"));
-const blendOn = () => quality === "high" && opt("c_blend") && gOct.visible && oct.drawn > 0 && canBlend();
+const subBlend = () => gSub.visible && sub.kind === "splat" && sub.map.size > 0;
+const blendOn = () => quality === "high" && opt("c_blend") && ((gOct.visible && oct.drawn > 0) || subBlend()) && canBlend();
 const _bm = { blending:THREE.CustomBlending, blendSrc:THREE.OneFactor, blendDst:THREE.OneFactor, blendEquation:THREE.AddEquation };
 // Interaction LOD (Low, or ?lod=1): while the camera moves the scene is drawn into a target at LOD_SCALE of the canvas size and the EDL
 // pass scales it up (4 neighbours). The point scale follows that target, so the octree also refines one level coarser (about a quarter of
@@ -359,13 +360,13 @@ function renderFrame() {
   if (blend) {
     if (!edl.acc) edl.acc = new THREE.WebGLRenderTarget(s.x, s.y, { type:THREE.HalfFloatType, depthBuffer:false, minFilter:THREE.NearestFilter, magFilter:THREE.NearestFilter });
     const ou = octUni; ou.depth.value = edl.rt.depthTexture; ou.res.value.set(s.x, s.y); ou.near.value = camera.near; ou.far.value = camera.far; ou.pass.value = 1;
-    const m = octMat;
-    Object.assign(m, _bm); m.depthTest = false; m.depthWrite = false; m.transparent = true;
+    const ms = subBlend() ? [octMat, sub.mat] : [octMat];
+    for (const m of ms) { Object.assign(m, _bm); m.depthTest = false; m.depthWrite = false; m.transparent = true; }
     const cc = renderer.getClearColor(new THREE.Color()), ca = renderer.getClearAlpha();
     renderer.setRenderTarget(edl.acc); renderer.setClearColor(0x000000, 0); renderer.clear(true, false, false);
-    const keep = scene.fog; scene.fog = null; renderer.render(gOct, camera); scene.fog = keep;
+    const keep = scene.fog; scene.fog = null; renderer.render(gOct, camera); if (subBlend()) renderer.render(gSub, camera); scene.fog = keep;
     renderer.setClearColor(cc, ca);
-    m.blending = THREE.NormalBlending; m.depthTest = true; m.depthWrite = true; m.transparent = false;
+    for (const m of ms) { m.blending = THREE.NormalBlending; m.depthTest = true; m.depthWrite = true; m.transparent = false; }
     ou.pass.value = 0; ou.depth.value = null;   // unbind: pass 0 renders into edl.rt, sampling its depth there is a feedback loop (GL drops the draw)
   }
   if (lodOn) {   // EDL at the reduced size too, then one bilinear blit to the canvas (premultiplied colour, transparent background kept)
@@ -770,10 +771,30 @@ async function loadSceneChunks(sp) {
 // point version grew, newest chunks first — no request per chunk, and a moved chunk keeps the points it has. File mode fetches the files.
 const gSub = new THREE.Group(); scene.add(gSub);
 const sub = { run:null, map:new Map(), mat:null, dir:null };
+// High: round splats SUB_SPLAT_K × voxel wide with paraboloid depth and the blend pass, as the octree map (octMaterial): neighbouring
+// 1 cm points overlap into one smooth surface (first-person views of the lab replay showed a mosaic of hard-edged 1 cm squares with gaps).
+// Low (Pi 5 GPU) and see-through maps keep one square per voxel
+const SUB_SPLAT_K = 1.4;
+function subSplatMat() {
+  return octQuality(new THREE.ShaderMaterial({
+    uniforms:{ uSize:{ value:0.01 }, uScale:pointUniforms.scale, uMin:octUni.minPx, uMax:octUni.maxPx, uPass:octUni.pass, uDepth:octUni.depth, uRes:octUni.res, uNear:octUni.near, uFar:octUni.far, uBand:octUni.band, ...monoUniforms() },
+    vertexShader:`attribute vec3 color; uniform float uSize; uniform float uScale; uniform float uMin; uniform float uMax; varying vec3 vC; varying float vR; varying float vZ; ${MONO_GLSL}
+      void main(){ vec3 wp = (modelMatrix * vec4(position, 1.0)).xyz;
+        if (wp.z > uMapCeil || wp.z < uMapFloor || (uMono > 0.5 && inObj(wp))) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); gl_PointSize = 0.0; vC = vec3(0.0); vR = 0.0; vZ = 0.0; return; }   // height cut · a registered object stands here
+        vC = uMono > 0.5 ? monoCol(wp.z) : color; vec4 mv = modelViewMatrix * vec4(position, 1.0);
+        gl_PointSize = clamp(uSize * uScale / -mv.z, uMin, uMax); vR = 0.5 * gl_PointSize * -mv.z / uScale; vZ = -mv.z; gl_Position = projectionMatrix * mv; }`,
+    fragmentShader:SPLAT_FRAG, extensions:{ fragDepth:true } }));
+}
 function subMat() {
-  const sp = view && view.scene_points, size = ((sp && sp.voxel) || 0.01) * opt("n_ssize");
-  if (!sub.mat) sub.mat = pointMat({ size, vertexColors:true, square:true, opacity:opt("n_sop"), mono:true });
-  sub.mat.uniforms.uSize.value = size; sub.mat.uniforms.uOpacity.value = opt("n_sop");
+  const sp = view && view.scene_points, vox = ((sp && sp.voxel) || 0.01) * opt("n_ssize");
+  const kind = quality === "high" && opt("n_sop") >= 1 ? "splat" : "square";
+  if (sub.mat && sub.kind !== kind) { sub.mat.dispose(); sub.mat = null; }
+  if (!sub.mat) {
+    sub.kind = kind; sub.mat = kind === "splat" ? subSplatMat() : pointMat({ size:vox, vertexColors:true, square:true, opacity:opt("n_sop"), mono:true });
+    for (const c of sub.map.values()) c.mesh.material = sub.mat;
+  }
+  if (kind === "splat") { sub.mat.uniforms.uSize.value = vox * SUB_SPLAT_K; octQuality(sub.mat); }
+  else { sub.mat.uniforms.uSize.value = vox; sub.mat.uniforms.uOpacity.value = opt("n_sop"); }
   return sub.mat;
 }
 function subPose(c, p, o) {   // p: r (row order) then translation; points are mm → scale 0.001
@@ -1049,6 +1070,21 @@ octVis.tex.magFilter = octVis.tex.minFilter = THREE.NearestFilter; octVis.tex.ge
 // splat size cap: 50 px (v0.8.0) so near surfaces stay closed on the board / PC screens; 14 px on touch screens (phones), where close-up points swelled into big discs
 const octUni = { sizeK:{ value:1.3 }, minPx:{ value:1.5 }, maxPx:{ value:matchMedia("(pointer: coarse)").matches ? 14 : 50 }, vis:{ value:octVis.tex }, nodes:{ value:null }, ceil:{ value:1e9 }, vox:{ value:0.02 }, g:{ value:32 }, depthL:{ value:5 },
                  pass:{ value:0 }, depth:{ value:null }, res:{ value:new THREE.Vector2(1, 1) }, near:{ value:0.05 }, far:{ value:500 }, band:{ value:1.5 } };
+// round splat fragment shader (octree map and High chunk map): pass 0 colour (+ paraboloid depth in High), pass 1 blended colour × weight
+const SPLAT_FRAG = `uniform float uPass; uniform sampler2D uDepth; uniform vec2 uRes; uniform float uNear; uniform float uFar; uniform float uBand; varying vec3 vC; varying float vR; varying float vZ;
+      void main(){ vec2 q = gl_PointCoord * 2.0 - 1.0; float r2 = dot(q, q); if (r2 > 1.0) discard;
+        if (uPass < 0.5) {
+          gl_FragColor = vec4(vC, 1.0);
+#ifdef PARA
+          // paraboloid splat: depth grows towards the rim, so overlapping splats of one noisy surface meet in smooth curves instead of
+          // flat steps, and EDL shades the surface, not every disc
+          float zv = vZ + 0.5 * vR * r2, a = (uFar + uNear) / (uFar - uNear), b = 2.0 * uFar * uNear / (uFar - uNear);
+          gl_FragDepthEXT = 0.5 * (a - b / zv) + 0.5;
+#endif
+          return; }
+        float z = texture2D(uDepth, gl_FragCoord.xy / uRes).r * 2.0 - 1.0, front = 2.0 * uNear * uFar / (uFar + uNear - z * (uFar - uNear));
+        if (vZ > front + max(uBand * vR, 0.006 * front)) discard;
+        float w = 1.0 - r2; gl_FragColor = vec4(vC * w, w); }`;
 function octMaterial() {
   // round splats sized by the local point spacing: neighbouring points overlap into a closed surface and EDL shades its edges;
   // colours are drawn as stored (sRGB photo colours straight to the sRGB canvas). Pass 1 (blended splats, see renderFrame): colour ×
@@ -1080,20 +1116,7 @@ function octMaterial() {
         }
         float px = sp / exp2(d) * uK * uScale / -mv.z;
         gl_PointSize = clamp(px, uMin, uMax); vR = 0.5 * gl_PointSize * -mv.z / uScale; vZ = -mv.z; gl_Position = projectionMatrix * mv; }`,
-    fragmentShader:`uniform float uPass; uniform sampler2D uDepth; uniform vec2 uRes; uniform float uNear; uniform float uFar; uniform float uBand; varying vec3 vC; varying float vR; varying float vZ;
-      void main(){ vec2 q = gl_PointCoord * 2.0 - 1.0; float r2 = dot(q, q); if (r2 > 1.0) discard;
-        if (uPass < 0.5) {
-          gl_FragColor = vec4(vC, 1.0);
-#ifdef PARA
-          // paraboloid splat: depth grows towards the rim, so overlapping splats of one noisy surface meet in smooth curves instead of
-          // flat steps, and EDL shades the surface, not every disc
-          float zv = vZ + 0.5 * vR * r2, a = (uFar + uNear) / (uFar - uNear), b = 2.0 * uFar * uNear / (uFar - uNear);
-          gl_FragDepthEXT = 0.5 * (a - b / zv) + 0.5;
-#endif
-          return; }
-        float z = texture2D(uDepth, gl_FragCoord.xy / uRes).r * 2.0 - 1.0, front = 2.0 * uNear * uFar / (uFar + uNear - z * (uFar - uNear));
-        if (vZ > front + max(uBand * vR, 0.006 * front)) discard;
-        float w = 1.0 - r2; gl_FragColor = vec4(vC * w, w); }`, extensions:{ fragDepth:true } }));
+    fragmentShader:SPLAT_FRAG, extensions:{ fragDepth:true } }));
 }
 // one material for every pool segment (one program and state set)
 const octMat = octMaterial();
