@@ -96,6 +96,7 @@
   #b_level { position:absolute; right:64px; bottom:14px; z-index:7; height:42px; padding:0 14px; display:flex; align-items:center; gap:6px;
     background:var(--panel); border:1px solid var(--line); border-radius:21px; color:#cfd5e2; cursor:pointer; font-size:13px; }
   body.panel-open #b_level { right:398px; }
+  #trk { position:absolute; top:16px; left:50%; transform:translateX(-50%); z-index:7; padding:8px 16px; border-radius:18px; color:#111; font-size:13px; font-weight:600; display:none; box-shadow:0 2px 10px rgba(0,0,0,.25); }
   #b_level:hover { background:rgba(120,180,255,.16); color:#fff; border-color:rgba(120,180,255,.45); }
   #b_level:disabled { opacity:.45; cursor:default; }
   @keyframes rspin { to { transform:rotate(360deg); } }
@@ -122,7 +123,7 @@
   .hit .pc { font-variant-numeric:tabular-nums; font-weight:600; width:38px; text-align:right; }
   .hit .by { font-size:10.5px; padding:1px 7px; border-radius:999px; border:1px solid var(--line); color:#c9cfdc; }
   .lbl.find { border-color:rgba(74,222,128,.6); }
-  body.ui-off #b_reset, body.ui-off #b_level, body.ui-off #cam, body.ui-off #tools, body.ui-off #panel, body.ui-off #title, body.ui-off #keys, body.ui-off #find, body.ui-off #floors, body.ui-off #show, body.ui-off #legend { display:none; }
+  body.ui-off #b_reset, body.ui-off #b_level, body.ui-off #trk, body.ui-off #cam, body.ui-off #tools, body.ui-off #panel, body.ui-off #title, body.ui-off #keys, body.ui-off #find, body.ui-off #floors, body.ui-off #show, body.ui-off #legend { display:none; }
   canvas.crop { max-width:100%; image-rendering:pixelated; border:1px solid var(--line); display:block; }
   .stats { color:var(--mute); font-size:11px; }
   @media (max-width:700px) { #panel { left:8px; right:8px; width:auto; top:auto; height:45%; } body.panel-open #b_reset { right:14px; bottom:calc(45% + 24px); } body.panel-open #b_level { right:64px; bottom:calc(45% + 24px); } #keys, #legend, #floors, #cam { display:none !important; } #show { bottom:14px; } #find { left:8px; right:8px; top:56px; width:auto; } #f_out { max-height:30vh; } }
@@ -141,6 +142,7 @@
 <div id="keys"><b>Drag</b><span id="k_drag">pan</span><b>Wheel</b>zoom<b>Click an object</b>see its card<b>/</b>search<b>T</b>plan<b>F</b>3D<b>Esc</b>clear<b>H</b>hide UI</div>
 <div id="legend"><i class="ln" style="--c:#ff3d9a"></i>Walked path<i class="dt" style="--c:#22c55e"></i>Start</div>
 <button id="b_reset" title="Reset: re-acquire the camera pose and rebuild the map from empty" aria-label="Reset map"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/></svg></button>
+<div id="trk" role="status"></div>
 <button id="b_level" title="Level: hold the camera level, then press to turn the map so the current camera pose is horizontal" aria-label="Level the map"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 12h18"/><circle cx="12" cy="12" r="3"/></svg>Level</button>
 <div id="cam"><div class="hd">Camera</div><img id="cam_img" alt="live camera"></div>
 <div id="card"></div>
@@ -1971,6 +1973,18 @@ $("b_demo").onclick = () => { if (planMode && !controls.autoRotate) fitView(fals
   setInterval(() => { const s = last ? (Date.now() - last) / 1000 : 0; hd.textContent = s > 1.5 ? `Camera · ${Math.round(s)} s ago` : "Camera"; }, 500);
   next();
 })();
+// tracking banner: the handheld pose has been lost or held (new map not joined, nothing is mapped) for over 1 s — tell the operator what to do
+let hhBadSince = 0;
+setInterval(() => {
+  const b = $("trk");
+  if (!hhLost) { hhBadSince = 0; b.style.display = "none"; return; }
+  if (!hhBadSince) hhBadSince = Date.now();
+  if (Date.now() - hhBadSince < 1000) return;
+  const held = hhLost === "held";
+  b.textContent = held ? "Not on the map yet — walk back slowly to a place already mapped" : "Tracking lost — hold still, then move slowly";
+  b.style.background = held ? "rgba(240,160,32,.95)" : "rgba(229,72,77,.95)";
+  b.style.display = "block";
+}, 250);
 $("b_level").onclick = () => { const b = $("b_level"); b.disabled = true; fetch("/api/level").finally(() => setTimeout(() => { b.disabled = false; }, 3000)); };
 $("b_reset").onclick = () => { const b = $("b_reset"); b.disabled = true; fetch("/api/reset").finally(() => setTimeout(() => { b.disabled = false; }, 3000)); };
 $("b_panel").onclick = () => togglePanel();

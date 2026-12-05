@@ -1522,12 +1522,10 @@ mod tests {
     #[test]
     fn typical_caps_every_indoor_coco_name() {
         // COCO 80 종 중 바깥 물체 이름만 전형 크기가 없음
-        let outdoor = ["car", "motorcycle", "airplane", "bus", "train", "truck", "boat", "traffic light", "fire hydrant", "stop sign", "parking meter",
-            "horse", "sheep", "cow", "elephant", "bear", "zebra", "giraffe", "skis", "snowboard", "kite", "surfboard"];
         for n in crate::seg::COCO {
             match typical(n) {
                 Some(l) => assert!(l[0] >= l[1] && l[1] >= l[2], "{n}: 큰 순서"),
-                None => assert!(outdoor.contains(&n), "{n}: 전형 크기 없음"),
+                None => assert!(crate::seg::OUTDOOR.contains(&n), "{n}: 전형 크기 없음"),
             }
         }
         // 칸이 25 % 겹친 탁자 관측이라도 붙이면 2.8 m(탁자 상한 1.6 × 1.3 + 0.15 m 넘음): 새 물체, 병합도 안 함(책상 줄이 한 탁자로 자라던 것)

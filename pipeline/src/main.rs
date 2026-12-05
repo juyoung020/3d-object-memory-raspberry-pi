@@ -2749,7 +2749,7 @@ fn map_frame(_a: &Args, k: [f64; 4], t: f64, r_: &M3, pwc_: &V3, floor_z: f64, d
     let mut eb = EB.with(|c| c.take());
     // 깊이 > 0.2 m 판정: 원래 값이면 문턱 값 하나와 비교(나눗셈 없이 같은 판정)
     let raw_th = depth.raw().zip(depth.raw_above(0.2));
-    for d in dets.iter().flatten().filter(|_| map_ok) {
+    for d in dets.iter().flatten().filter(|d| map_ok && seg::indoor(d.cls)) {
         let c_obj = Instant::now();
         let name = seg::det_name(d.cls);
         let [x1, y1, x2, y2] = d.box_.map(|v| v as usize);

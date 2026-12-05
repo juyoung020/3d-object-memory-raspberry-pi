@@ -109,6 +109,9 @@ struct Rtab {
     float detection_rate = 1.f;
     double reloc_wait = 1.0;  // 놓친 뒤 이 시간(초) 동안은 같은 지도에서 다시 잡기만 시도(맡아 둔 지도에서도 이만큼 기다린 뒤 새 지도)
     double gap_join = 2.0;    // 맡은 지도를 루프 하나로 믿는 지도에 붙이는 것은 마지막 믿는 장면에서 이 시간(초) 안에 새 지도를 연 것만(오래 놓치면 그동안 돈 각도를 몰라 임시 위치가 틀림)
+    // 맞은 점 join_inl_lo 개 · join_n_lo 개 합의로 맡은 조각을 붙이는 것은 이 시간(초) 안에 놓친 조각만(보드 실시간 놓침은 1.3–2.7 초.
+    // 트롤리 196 초 놓친 조각이 맞은 점 183 인 반복 구조 루프 6 개로 틀리게 붙어 가짜 지도 9.1 %)
+    double gap_agree = 3.0;
     // 여러 루프가 같은 옮김을 말하면 받음(옮김 크기 · 놓친 시간과 상관없이, 같은 조각 안 루프 · 맡은 조각 붙이기 각각): join_win 초 안에 맞은 점 join_inl 개 넘는
     // 루프가 연이어 join_n 개, 지금 위치에서 서로 join_m m · join_deg° 안. 반복 구조(트롤리 선반)의 틀린 루프도 서로 맞지만 맞은 점이 적음(트롤리 되돌린 루프 최대 232, 실시간 진짜 297–587).
     // 맞은 점이 join_inl_lo 개 넘는 루프는 연이어 join_n_lo 개 같으면 받음(보드 실시간: 바닥을 보다 놓친 조각이 맞은 점 230–244 인 루프 15 개가 0.42 m · 51.8° 로 같은 옮김을 말했으나 되돌려 노란색으로 남음)
@@ -738,7 +741,7 @@ int rtab_step(void* h, const uint8_t* color, int is_rgb, const uint16_t* depth_m
                             n_hi += it->inl >= r.join_inl;
                         }
                     }
-                    const bool consensus = n_hi >= r.join_n || n_agree >= r.join_n_lo;
+                    const bool consensus = n_hi >= r.join_n || (n_agree >= r.join_n_lo && (same || r.held_gap <= r.gap_agree));
                     const bool ok = same ? ((dm <= 0.3 + 0.05 * path + em && dd <= 10 + 0.5 * path + ed) || consensus)
                                   : join ? ((r.held_gap <= r.gap_join && dm <= 0.5 && dd <= 15) || consensus)
                                          : !r.anchored;

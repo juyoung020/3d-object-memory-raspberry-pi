@@ -386,6 +386,13 @@ pub const COCO: [&str; 80] = [
 pub fn det_name(cls: usize) -> &'static str {
     if COCO_MODEL.load(std::sync::atomic::Ordering::Relaxed) { COCO.get(cls).copied().unwrap_or("object") } else { "object" }
 }
+/// COCO 80 종 중 바깥 물체(차 · 동물 · 신호등 · 스키 등): 실내 기억에는 넣지 않음(트롤리 연구실 재생에서 벽 모서리가 airplane 으로 세 번 넘게 잡혀 이름표로 뜸)
+pub const OUTDOOR: [&str; 22] = ["car", "motorcycle", "airplane", "bus", "train", "truck", "boat", "traffic light", "fire hydrant", "stop sign", "parking meter",
+    "horse", "sheep", "cow", "elephant", "bear", "zebra", "giraffe", "skis", "snowboard", "kite", "surfboard"];
+/// 물체 기억에 넣을 검출인지: 바깥 물체 클래스가 아니면
+pub fn indoor(cls: usize) -> bool {
+    !OUTDOOR.contains(&det_name(cls))
+}
 
 fn seg_post_any(raw: &SegRaw, geom: LbGeom, w: usize, h: usize, conf: f32) -> Vec<Det> {
     if let Some(hd) = &raw.heads {
