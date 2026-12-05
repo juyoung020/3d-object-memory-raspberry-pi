@@ -671,7 +671,7 @@ pub fn spawn_reader(dev: &str, ring: Arc<Ring>) -> Result<std::thread::JoinHandl
     const I2C_SLAVE: std::ffi::c_ulong = 0x0703;
     let mut f = std::fs::OpenOptions::new().read(true).write(true).open(dev).map_err(|e| format!("{dev}: {e} (I2C 켜기: sudo dtparam i2c_arm=on)"))?;
     let fd = f.as_raw_fd();
-    let mut rd = |f: &mut std::fs::File, reg: u8, out: &mut [u8]| f.write(&[reg]).is_ok_and(|n| n == 1) && f.read(out).is_ok_and(|n| n == out.len());
+    let rd = |f: &mut std::fs::File, reg: u8, out: &mut [u8]| f.write(&[reg]).is_ok_and(|n| n == 1) && f.read(out).is_ok_and(|n| n == out.len());
     let mut addr = 0;
     for a in [0x69u16, 0x68] {
         let mut who = [0u8];

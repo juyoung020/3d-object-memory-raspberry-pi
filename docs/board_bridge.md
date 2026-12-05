@@ -46,7 +46,7 @@ bash scripts/cross_board.sh kau@192.168.219.101 ondevice-cross -- --help   # 보
 
 ## 원본 RTAB-Map 위치 추적(`rtabmap` 기능)
 
-`rtabmap` 기능으로 빌드하면 위치 추적이 원본 RTAB-Map 0.24.2(C++)다(`slam/cpp/rtab.cc` · `slam/src/rtab.rs`). 카메라 입력 · 물체 기억 · 뷰어는 포팅판과 같고, 장면마다 컬러 · 깊이를 원본 `Odometry` 에 넣고 1 초마다 `Rtabmap::process` 로 지도 노드 · 루프 클로저 · 그래프 최적화를 한다. 놓쳤을 때 같은 지도에서 다시 잡기 · 새 지도 · 이어질 때까지 맡아 두기 · 그래프 블록은 [bridge.md](bridge.md) 와 같다. IMU 는 이 길에서 쓰지 않고, 바닥 수평은 물체 기억이 시작 장면으로 맞춘다.
+`rtabmap` 기능으로 빌드하면 위치 추적이 원본 RTAB-Map 0.24.2(C++)다. RTAB-Map 객체(`Odometry` · `Rtabmap` · ICP · 다시 잡기 정합 · 깊이 점구름)는 얇은 C++ 층 `slam/cpp/rtab.cc` 가 들고 함수만 내보내고, 장면마다의 판단(놓침 · 깊이 다리 · 다시 잡기 · 새 지도 · 루프 문턱 · 그래프 블록)은 Rust `slam/src/rtab.rs` 가 한다. 위치 곱 · 역 · 보간은 원본 `Transform`(float) 으로 계산한다(깊이 다리 ICP 는 추측의 아주 작은 차이에도 결과가 바뀜). 카메라 입력 · 물체 기억 · 뷰어는 포팅판과 같고, 장면마다 컬러 · 깊이를 원본 `Odometry` 에 넣고 1 초마다 `Rtabmap::process` 로 지도 노드 · 루프 클로저 · 그래프 최적화를 한다. 놓쳤을 때 같은 지도에서 다시 잡기 · 새 지도 · 이어질 때까지 맡아 두기 · 그래프 블록은 [bridge.md](bridge.md) 와 같다. IMU 는 이 길에서 쓰지 않고, 바닥 수평은 물체 기억이 시작 장면으로 맞춘다.
 
 - 설정: `docs/rtabmap_orig.ini`(빌드에 넣음) ← 명령줄 `--Group/Name 값`. [rtabmap_tuning.md](rtabmap_tuning.md) "추천"(F2F, 특징 400, GFTT/BRIEF, GTSAM).
 - 원본 라이브러리(보드, 소스 `~/src`, 빌드 `~/build`, 설치 `~/opt`): OpenCV 4.10 + contrib(`~/opt/opencv`) · GTSAM(`~/opt/gtsam`) · RTAB-Map 0.24.2(`~/opt/rtabmap_a76`, `-mcpu=cortex-a76`, `WITH_GTSAM=ON`, `WITH_QT=OFF`). 다른 폴더면 `RTABMAP_DIR` · `OPENCV_DIR`.

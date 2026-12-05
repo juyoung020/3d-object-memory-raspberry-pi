@@ -191,10 +191,6 @@ pub fn ply(dst: &Path, pts: Vec<([f32; 3], [u8; 3])>) {
     write_lazy(dst, Box::new(move || common::img::ply(&pts)));
 }
 
-// PNG 압축은 기록 스레드에서(물체 사진이 바뀔 때 본 스레드가 장당 수십 ms 멈추던 것). 화소는 Arc 로 나눠 받아 복사 없이 압축
-pub fn png_rgb(dst: &Path, w: u32, h: u32, px: Arc<Vec<u8>>) {
-    write_lazy(dst, Box::new(move || common::img::png_rgb(w, h, &px)));
-}
 /// 물체 대표 사진: JPEG(품질 75, 한 장 몇 KB)
 pub fn jpg_rgb(dst: &Path, w: u32, h: u32, px: Arc<Vec<u8>>) {
     write_lazy(dst, Box::new(move || {
@@ -203,6 +199,7 @@ pub fn jpg_rgb(dst: &Path, w: u32, h: u32, px: Arc<Vec<u8>>) {
         b
     }));
 }
+// PNG 압축은 기록 스레드에서(물체 사진이 바뀔 때 본 스레드가 장당 수십 ms 멈추던 것). 화소는 Arc 로 나눠 받아 복사 없이 압축
 pub fn png_gray(dst: &Path, w: u32, h: u32, px: Arc<Vec<u8>>) {
     write_lazy(dst, Box::new(move || common::img::png_gray(w, h, &px)));
 }

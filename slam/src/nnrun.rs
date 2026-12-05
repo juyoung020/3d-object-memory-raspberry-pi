@@ -105,6 +105,7 @@ impl Net {
 
     /// 입력(바이트: f32 면 f32 의 바이트, u8 이면 그대로) 하나를 올림. 결과는 out(모든 출력 이어 붙임)에 바로 쓰인다.
     /// DXRT 는 바로 돌아오고, 입력 버퍼와 out 은 [`Net::wait`] 까지 그대로 둔다
+    #[cfg_attr(not(any(feature = "dxrt", feature = "onnx")), allow(unused_variables))]
     pub fn submit(&mut self, input: &[u8], out: &mut Vec<f32>) -> Ticket {
         match &mut self.kind {
             #[cfg(feature = "dxrt")]
