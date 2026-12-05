@@ -243,14 +243,15 @@ impl Side {
         let (stride, _) = node.set_video_format(w, h, fourcc).map_err(|e| format!("{}: 형식: {e}", node.path))?;
         node.set_fps(fps).map_err(|e| format!("{}: fps: {e}", node.path))?;
         let s = Stream::new(node, v4l2::BUF_TYPE_VIDEO_CAPTURE, 4).map_err(|e| format!("버퍼: {e}"))?;
-        let md = match md {
-            Some(p) => {
-                let n = Node::open(&p).map_err(|e| format!("{p}: {e}"))?;
+        // 메타데이터 노드를 못 열면(WSL 커널의 uvcvideo 처럼 D4XX 메타 형식이 없으면 S_FMT 가 EBUSY) 메타 없이 감:
+        // 시각은 커널 버퍼 시각(컬러 · 깊이 같은 시계, take 참고), 노출 등 메타 값은 비어 있음
+        let md = md.and_then(|p| {
+            let r = Node::open(&p).map_err(|e| format!("{p}: {e}")).and_then(|n| {
                 n.set_meta_format().map_err(|e| format!("{p}: 메타 형식: {e}"))?;
-                Some(Stream::new(n, v4l2::BUF_TYPE_META_CAPTURE, 8).map_err(|e| format!("{p}: 메타 버퍼: {e}"))?)
-            }
-            None => None,
-        };
+                Stream::new(n, v4l2::BUF_TYPE_META_CAPTURE, 8).map_err(|e| format!("{p}: 메타 버퍼: {e}"))
+            });
+            r.map_err(|e| eprintln!("rsdriver: 메타데이터 없이 진행({e}) — 시각은 커널 버퍼 시각")).ok()
+        });
         Ok(Side { s, md, metas: VecDeque::new(), held: None, stride: stride as usize, unwrap: Unwrap::default(), hw_ms: 0.0 })
     }
     fn start(&mut self) -> Result<(), String> {

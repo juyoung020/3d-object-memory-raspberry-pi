@@ -132,6 +132,12 @@ const FLY_PX: usize = 2;
 const FLY_REL: f64 = 0.03;
 const FLY_ABS: f64 = 0.02;
 
+/// 스트림 입력이 첫 장면 카메라를 똑바로 선 것으로 보고 시작하는지: 실시간(--live) 또는 우리 깊이 카메라 녹화(calib.json) 재생.
+/// 그 밖의 재생은 바닥 합의만으로 수평을 정한다(합의 전 장면은 지도 · 물체에 넣지 않음)
+fn starts_upright(a: &Args) -> bool {
+    a.stream.is_some() && (a.live > 0.0 || a.slam.as_ref().is_some_and(|s| s.is_own_recording()))
+}
+
 /// 마스크 침식(정사각 k×k): 가장자리 깊이 번짐 제거
 #[cfg(test)]
 fn erode(m: &[bool], w: usize, h: usize, r: usize) -> Vec<bool> {
@@ -306,7 +312,7 @@ impl Clock {
 /// 한 장면의 '대략 수평'인 가장 큰 면(바닥·책상)을 RANSAC 으로 찾아 그 위쪽 법선을 세계 좌표로(IMU 없이 중력 방향 단서).
 /// 여러 장면의 법선을 모아 다수결로 수평을 정한다(gravity 합의).
 /// floor_only: 카메라보다 0.3 m 넘게 아래인 면만(실시간: 천장 · 책상 위를 바닥으로 잡지 않게)
-fn up_normal(depth: &Depth, w: usize, h: usize, k: [f64; 4], r: &M3, floor_only: bool) -> Option<V3> {
+fn up_normal(depth: &Depth, w: usize, h: usize, k: [f64; 4], r: &M3, floor_only: bool, max_deg: f64) -> Option<V3> {
     let [fx, fy, cx, cy] = k;
     let mut pts: Vec<V3> = vec![];
     for v in (0..h).step_by(8) {
@@ -340,8 +346,8 @@ fn up_normal(depth: &Depth, w: usize, h: usize, k: [f64; 4], r: &M3, floor_only:
         if dot(&n, &up_c) < 0.0 {
             n = n.map(|x| -x);
         }
-        if dot(&n, &up_c) < 50f64.to_radians().cos() {
-            continue; // 가정한 위에서 50° 넘게 기운 면(벽)은 제외
+        if dot(&n, &up_c) < max_deg.to_radians().cos() {
+            continue; // 가정한 위에서 max_deg 넘게 기운 면(벽)은 제외
         }
         let d = dot(&n, &a);
         if floor_only && d > -0.3 {
@@ -1237,8 +1243,8 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
     let mut leveled = a.stream.is_none();
     // 실시간 스트림: 위치는 받는 스레드가 바로 냄(early_pose)
     let early_pose_on = a.stream.is_some() && a.live > 0.0;
-    // 실시간: 첫 장면 카메라가 똑바로 서 있다고 보고(위 = 첫 장면 카메라의 −y) 처음부터 수평으로 보여 주고, 바닥 합의가 나오면 한 번 고쳐 다시 쌓는다
-    let (mut upright, mut refine) = (a.stream.is_some() && a.live > 0.0, false);
+    // 실시간 · 우리 녹화 재생: 첫 장면 카메라가 똑바로 서 있다고 보고(위 = 첫 장면 카메라의 −y) 처음부터 수평으로 보여 주고, 바닥 합의가 나오면 한 번 고쳐 다시 쌓는다
+    let (mut upright, mut refine) = (starts_upright(a), false);
     let mut level_rejected = false; // 바닥 합의를 버렸다는 알림을 한 번만
     let mut force_rb = false; // 수평 버튼: 기다리지 않고 바로 다시 쌓기
     let mut stream_fix: M3 = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]; // 스트림 위치에 곱할 수평 맞춤 회전
@@ -1422,7 +1428,7 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
             let c_vo = Instant::now();
             // 수평 합의: 위치가 확인된 장면마다 수평면 법선(세계)을 모으고, 15 장 이상이 10° 안에서 합의하면 세계를 한 번 바로 세운다
             if (!leveled || refine) && a.stream.is_some() {
-                if let Some(n) = up_normal(&depth, w, h, seq.k, &r, refine) {
+                if let Some(n) = up_normal(&depth, w, h, seq.k, &r, refine, if refine && starts_upright(&a) { UPRIGHT_PLANE_MAX_DEG } else { 50.0 }) {
                     grav_obs.push(n);
                 }
                 if grav_obs.len() >= 15 {
@@ -1438,9 +1444,9 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
                         let up = mean(&inl);
                         let fix = rot_between(&up, &[0.0, 0.0, 1.0]);
                         let tilt = up[2].clamp(-1.0, 1.0).acos().to_degrees();
-                        // 실시간 카메라는 시작 장면을 수평으로 든다: 바닥 합의는 작은 기울기만 고침(책상 위 물건들이 만든 비스듬한 면을 바닥으로 잡지 않게).
-                        // 녹화 재생은 첫 장면이 46° 숙여 있기도 해서 70° 까지
-                        let max_tilt = if a.slam.as_ref().is_some_and(|s| s.camera()) { LIVE_LEVEL_MAX_DEG } else { 70.0 };
+                        // 실시간 카메라 · 우리 녹화는 시작 장면을 수평으로 든다: 바닥 합의는 작은 기울기만 고침(비스듬히 보인 벽 · 책상 위 물건 면을 바닥으로 잡지 않게).
+                        // 다른 녹화(TUM)는 첫 장면이 46° 숙여 있기도 해서 70° 까지
+                        let max_tilt = if starts_upright(&a) { LIVE_LEVEL_MAX_DEG } else { 70.0 };
                         if refine && tilt > max_tilt {
                             // 첫 장면이 똑바르다는 가정과 크게 다르면 믿지 않음(세계를 뒤집지 않음, 천장은 floor_only 로 이미 빠짐): 모은 것을 버리고 계속
                             if !level_rejected {
@@ -1487,7 +1493,7 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
                 // IMU 로 중력에 맞춘 지도(GRAVITY)는 위치 쪽이 중력을 지키므로 바닥으로 고치지 않음: 비스듬한 면을 바닥으로 잡으면 고칠수록 더 숙여져
                 // 가만히 있어도 지도가 계단처럼 기울며 겹겹이 쌓였다(위치 쪽 지도 기울기 0.0° 인데 받은 쪽 −30°)
                 if !gravity && nkf % 3 == 0 && !no_map {
-                    if let Some(n) = up_normal(&depth, w, h, seq.k, &r, true) {
+                    if let Some(n) = up_normal(&depth, w, h, seq.k, &r, true, 50.0) {
                         let n = { let l = norm(&n).max(1e-9); n.map(|x| x / l) };
                         if n[2] > 25f64.to_radians().cos() {
                             let half = { let m = add(&n, &[0.0, 0.0, 1.0]); let l = norm(&m).max(1e-9); m.map(|x| x / l) };
@@ -1495,7 +1501,9 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
                             tilt_c = orthonormal(&mm(&step, &tilt_c)); // 곱이 쌓여도 회전으로 남게
                             r = mm(&step, &r);
                             big_tilt.clear();
-                        } else {
+                        } else if !a.slam.as_ref().is_some_and(|s| s.camera()) {
+                            // 실시간 카메라는 시작 장면을 수평으로 들고(수평 맞춤 15° 상한과 같은 가정) 놓친 조각은 루프로 처음 지도에 다시 붙으므로 한 번에 크게 돌리지 않음:
+                            // 손에 든 카메라가 책상을 내려다볼 때 비스듬한 면 합의로 지도를 41 ~ 47° 씩 두 번 돌려 지도가 기울었다.
                             // 25° 넘게 기운 바닥: 위치 추적이 놓친 뒤 새 지도 조각이 통째로 기운 경우(빈 녹화 구간 뒤 31 ~ 45°).
                             // 한 장으로는 믿지 않고, 바닥 법선 BIG_TILT_N 개가 10° 안에서 60 % 넘게 모이면 그 평균으로 한 번에 맞춤
                             big_tilt.push(n);
@@ -2304,7 +2312,10 @@ const ALT_JUMP_M: f64 = 0.3;
 /// 바닥 높이계: 잰 높이 어긋남이 지금 고침과 이만큼(m) 넘게 다르면 그 장면 값은 버림(책상 윗면을 바닥으로 잰 경우)
 const ALT_GATE_M: f64 = 0.3;
 /// 실시간 카메라(IMU 없음): 시작 장면을 수평으로 보고, 바닥 합의는 이 각도(°) 이하의 기울기만 고침
-const LIVE_LEVEL_MAX_DEG: f64 = 15.0;
+const LIVE_LEVEL_MAX_DEG: f64 = 25.0;
+/// 시작 장면을 수평으로 볼 때 바닥 후보 면은 가정한 위에서 이 각도(°) 안만: 50° 까지 받으면 숙여 든 카메라에 비스듬히 보인 벽(45° 안팎)이
+/// 바닥보다 점이 많아 바닥으로 뽑혀 지도를 46 ~ 47° 돌렸다(walk1 · 방 시험, 돌린 뒤 천장이 45° 기욺)
+const UPRIGHT_PLANE_MAX_DEG: f64 = 30.0;
 /// 25° 넘게 기운 바닥 법선을 한 번에 고치기 전에 모으는 수(세 장마다 하나: 15 Hz 에서 약 3 초)
 const BIG_TILT_N: usize = 15;
 const CEIL_BIN_M: f64 = 0.1;
@@ -3427,6 +3438,31 @@ mod erode_tests {
                 assert_eq!(super::erode(&m, w, h, r), eb.b);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod upright_tests {
+    fn args(extra: &[&str]) -> super::Args {
+        let v = ["ondevice", "--out", "x", "--seg", "none", "--embed", "none"].iter().chain(extra).map(|s| s.to_string()).collect();
+        super::args(&common::cli::Argv::new(v))
+    }
+
+    /// 우리 녹화(calib.json) 재생은 --live 없이도 똑바로 선 첫 장면으로 시작(바닥 합의만 기다리면 강의실 녹화는 44° 틀린 면을 바닥으로 잡아
+    /// 모든 장면이 위를 보는 장면으로 빠져 점 · 물체가 0 이었다), 다른 재생(TUM)은 --live 일 때만
+    #[test]
+    fn own_recording_starts_upright() {
+        let d = std::env::temp_dir().join(format!("upright_{}", std::process::id()));
+        let (own, tum) = (d.join("own"), d.join("tum"));
+        std::fs::create_dir_all(&own).unwrap();
+        std::fs::create_dir_all(&tum).unwrap();
+        std::fs::write(own.join("calib.json"), "{}").unwrap();
+        let slam = |p: &std::path::Path| format!("--rsdrec {} --rate 0", p.display());
+        assert!(super::starts_upright(&args(&["--slam", &slam(&own)])));
+        assert!(!super::starts_upright(&args(&["--slam", &slam(&tum)])));
+        assert!(super::starts_upright(&args(&["--slam", &slam(&tum), "--live", "1"])));
+        assert!(!super::starts_upright(&args(&[])));
+        std::fs::remove_dir_all(&d).unwrap();
     }
 }
 
