@@ -1055,7 +1055,7 @@ mod sys {
 
 fn usage() {
     common::info!(
-        "ondevice slam (--tum|--rsdrec <폴더> [--rate R] [--stride N] | --realsense [--serial S] [--size 640x480] [--color-size 1280x720] [--fps 15] [--camera-profile librealsense|tracking] [--exposure ms | --ae-cap ms] [--gain 0..128])\n            [--config <ini>] [--out -|<파일>] [--send-every N] [--queue N] [--block|--drop]\n            [--poses <파일>] [--final-poses <파일>] [--stats <파일>] [--max-frames N] [--reset-file <파일>] [--reloc-wait 초] [--reset-at N] [--imu /dev/i2c-1 [--imu-calib <yaml>] [--imu-bridge 초] [--imu-max-blur 화소] [--imu-exposure 초] [--imu-min-inliers N] [--imu-min-ratio R] [--imu-hold-wait 초] [--imu-hold-min-nodes N]] [--imu-csv <imu0.csv> (재생)] [--stress-gap 주기:길이 [--stress-imu-gap]] [--stress-blur 노출초 [--stress-gyro <imu0.csv>]] [--Group/Name 값 ...]"
+        "ondevice slam (--tum|--rsdrec <폴더> [--rate R] [--stride N] | --realsense [--serial S] [--size 640x480] [--color-size 1280x720] [--fps 15] [--camera-profile librealsense|tracking] [--exposure ms | --ae-cap ms] [--gain 0..128] [--record <폴더>])\n            [--config <ini>] [--out -|<파일>] [--send-every N] [--queue N] [--block|--drop]\n            [--poses <파일>] [--final-poses <파일>] [--stats <파일>] [--max-frames N] [--reset-file <파일>] [--reloc-wait 초] [--reset-at N] [--imu /dev/i2c-1 [--imu-calib <yaml>] [--imu-bridge 초] [--imu-max-blur 화소] [--imu-exposure 초] [--imu-min-inliers N] [--imu-min-ratio R] [--imu-hold-wait 초] [--imu-hold-min-nodes N]] [--imu-csv <imu0.csv> (재생)] [--stress-gap 주기:길이 [--stress-imu-gap]] [--stress-blur 노출초 [--stress-gyro <imu0.csv>]] [--Group/Name 값 ...]"
     );
 }
 
@@ -1083,6 +1083,7 @@ pub struct Args {
     exposure_ms: f64,
     ae_cap_ms: f64,
     camera_profile: String,
+    record: String,
     gain: i32,
     pub(crate) send_every: i64,
     pub(crate) queue: usize,
@@ -1157,6 +1158,7 @@ pub fn parse(argv: &[String]) -> Result<Args, i32> {
         block: -1,       // -1: 입력에 따라(재생 = 기다림, 카메라 = 버림)
         rate: 0.0,
         exposure_ms: 0.0,
+        record: String::new(),
         camera_profile: "librealsense".into(), // 컬러 제어: librealsense 와 같음(기본) | tracking(60 Hz · 노출 상한 16.6 ms)
         ae_cap_ms: 0.0, // 노출 상한(ms). 0 = 카메라 자동 노출. 밝은 방에서 번짐을 줄이려면 8.3(60 Hz 조명 한 주기)
         gain: -1,
@@ -1221,6 +1223,7 @@ pub fn parse(argv: &[String]) -> Result<Args, i32> {
             "--exposure" => a.exposure_ms = num(&val()?)?,
             "--ae-cap" => a.ae_cap_ms = num(&val()?)?,
             "--camera-profile" => a.camera_profile = val()?,
+            "--record" => a.record = val()?,
             "--gain" => a.gain = num(&val()?)? as i32,
             "--size" => {
                 let s = val()?;
@@ -2365,11 +2368,11 @@ fn run_in(a: Args, pool: Option<std::sync::Arc<rayon::ThreadPool>>) -> Result<i3
 pub fn open_camera(a: &Args) -> Result<Box<dyn FrameSource>, String> {
     #[cfg(feature = "rsdriver")]
     {
-        Ok(Box::new(crate::io::RsDriverSource::new(a.w, a.h, a.color, a.fps, &a.serial, a.exposure_ms, a.gain, a.ae_cap_ms, &a.camera_profile)?))
+        Ok(Box::new(crate::io::RsDriverSource::new(a.w, a.h, a.color, a.fps, &a.serial, a.exposure_ms, a.gain, a.ae_cap_ms, &a.camera_profile, &a.record)?))
     }
     #[cfg(not(feature = "rsdriver"))]
     {
-        let _ = (&a.serial, a.exposure_ms, a.gain, a.ae_cap_ms, a.w, a.h, a.color, a.fps, &a.camera_profile);
+        let _ = (&a.serial, a.exposure_ms, a.gain, a.ae_cap_ms, a.w, a.h, a.color, a.fps, &a.camera_profile, &a.record);
         Err("D435 입력은 리눅스 빌드(rsdriver 기능)에만 있음".into())
     }
 }

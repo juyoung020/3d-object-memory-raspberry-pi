@@ -1501,8 +1501,8 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
                             tilt_c = orthonormal(&mm(&step, &tilt_c)); // 곱이 쌓여도 회전으로 남게
                             r = mm(&step, &r);
                             big_tilt.clear();
-                        } else if !a.slam.as_ref().is_some_and(|s| s.camera()) {
-                            // 실시간 카메라는 시작 장면을 수평으로 들고(수평 맞춤 15° 상한과 같은 가정) 놓친 조각은 루프로 처음 지도에 다시 붙으므로 한 번에 크게 돌리지 않음:
+                        } else if !starts_upright(a) {
+                            // 실시간 카메라 · 우리 녹화는 시작 장면을 수평으로 들고(수평 맞춤 상한과 같은 가정) 놓친 조각은 루프로 처음 지도에 다시 붙으므로 한 번에 크게 돌리지 않음:
                             // 손에 든 카메라가 책상을 내려다볼 때 비스듬한 면 합의로 지도를 41 ~ 47° 씩 두 번 돌려 지도가 기울었다.
                             // 25° 넘게 기운 바닥: 위치 추적이 놓친 뒤 새 지도 조각이 통째로 기운 경우(빈 녹화 구간 뒤 31 ~ 45°).
                             // 한 장으로는 믿지 않고, 바닥 법선 BIG_TILT_N 개가 10° 안에서 60 % 넘게 모이면 그 평균으로 한 번에 맞춤
@@ -1580,9 +1580,10 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
                 alt.iter_mut().for_each(|a| a.1 += dz);
             }
             alt_p = Some(p);
-            // 잰 값이 지금 고침과 ALT_GATE_M 넘게 다르면 버림: 화면 아래가 책상 · 의자로 덮이면 책상 윗면(바닥 위 약 0.75 m)을 바닥으로 잼.
-            // 원점(z0)을 15 장 중앙값으로 막 정했을 때 고침은 0 이라 처음부터 같은 문턱
-            let alt_ok = floor_seen && z0.is_some_and(|z| (p[2] - z - h_now - alt_off).abs() <= ALT_GATE_M);
+            // 잰 바닥이 지금 고침보다 ALT_GATE_M 넘게 높으면 버림: 화면 아래가 책상 · 의자로 덮이면 책상 윗면(바닥 위 약 0.75 m)을 바닥으로 잼.
+            // 더 낮은 바닥은 받음(바닥 아래에는 면이 없음): 책상 앞에서 시작해 원점(z0)을 책상 윗면으로 정했어도 진짜 바닥이 보이면 내려감
+            // (보드 실시간 녹화: 책상에서 시작해 카메라가 바닥 위 0.60 m 로 정해지고, 바닥을 비춘 뒤에도 그대로였음)
+            let alt_ok = floor_seen && z0.is_some_and(|z| p[2] - z - h_now - alt_off <= ALT_GATE_M);
             if let (Some(z), true) = (z0, alt_ok) {
                 alt.push_back((t, p[2] - z - h_now));
             }
@@ -2298,7 +2299,9 @@ const MAX_DEPTH_M: f64 = 4.0;
 const FLOOR_MIN_FRAC: f64 = 0.08;
 /// 정한 천장 면(점 줄이 쓰고 물체 쪽이 읽음)
 static CEIL_TOP: std::sync::Mutex<Option<Plane>> = std::sync::Mutex::new(None);
-const CEIL_MIN_M: f64 = 0.3;
+/// 천장 면은 카메라 위 이 높이(m) 넘게만: 0.3 m 까지 받으면 선반 · 모니터 윗면 · 책상 밑면을 천장으로 잡아 그 위 점(벽 윗부분 · 선반)을 지웠다
+/// (보드 실시간 0.59 m, 강의실 녹화 0.43 m, 트롤리 0.32 m. 진짜 천장은 손에 든 카메라 위 1.0 ~ 1.2 m)
+const CEIL_MIN_M: f64 = 0.8;
 /// 카메라 시선이 수평보다 이만큼(°) 넘게 위면 그 장면은 지도 · 물체에 넣지 않음(천장)
 const LOOK_UP_DEG: f64 = 20.0;
 /// 바닥 높이 원점을 정하는 데 모으는 카메라 높이 표본 수(장면마다 화면 아래쪽 점으로 잰 값, 중앙값을 씀)
@@ -2312,7 +2315,7 @@ const ALT_JUMP_M: f64 = 0.3;
 /// 바닥 높이계: 잰 높이 어긋남이 지금 고침과 이만큼(m) 넘게 다르면 그 장면 값은 버림(책상 윗면을 바닥으로 잰 경우)
 const ALT_GATE_M: f64 = 0.3;
 /// 실시간 카메라(IMU 없음): 시작 장면을 수평으로 보고, 바닥 합의는 이 각도(°) 이하의 기울기만 고침
-const LIVE_LEVEL_MAX_DEG: f64 = 25.0;
+const LIVE_LEVEL_MAX_DEG: f64 = 10.0;
 /// 시작 장면을 수평으로 볼 때 바닥 후보 면은 가정한 위에서 이 각도(°) 안만: 50° 까지 받으면 숙여 든 카메라에 비스듬히 보인 벽(45° 안팎)이
 /// 바닥보다 점이 많아 바닥으로 뽑혀 지도를 46 ~ 47° 돌렸다(walk1 · 방 시험, 돌린 뒤 천장이 45° 기욺)
 const UPRIGHT_PLANE_MAX_DEG: f64 = 30.0;
@@ -2401,7 +2404,7 @@ impl Ceil {
         };
         if let Some((pl, n)) = self.cand {
             if n >= CEIL_HITS {
-                common::info!("천장 정함: 카메라 위 {:.2} m, 기울기 {:.1}°, 면에서 {:.2} m 아래부터 자름", pl.1 - dot(&pl.0, cam), pl.0[2].clamp(-1.0, 1.0).acos().to_degrees(), CEIL_CUT_M);
+                common::info!("천장 정함: 카메라 위 {:.2} m(카메라는 바닥 위 {:.2} m), 기울기 {:.1}°, 면에서 {:.2} m 아래부터 자름", pl.1 - dot(&pl.0, cam), cam[2], pl.0[2].clamp(-1.0, 1.0).acos().to_degrees(), CEIL_CUT_M);
                 self.z = Some((pl, cam[2]));
                 self.rel = Some((pl.0, pl.1 - dot(&pl.0, cam)));
                 *CEIL_TOP.lock().unwrap() = Some(pl);
@@ -2679,7 +2682,7 @@ impl PtsWorker {
                 common::info!("점 줄: 장면 {} 개, 점 고르기 {:.1} ms/장 + 지도 넣기 {:.1} ms/장, 청크 쓰기 합 {:.2} 초", s.nf, s.t_grid / n * 1e3, s.t_add / n * 1e3, s.t_write);
             }
             let cm = &s.chunks;
-            common::info!("점 지도: 청크 {} 개 · 점 {} · {:.1} MB(쌓는 청크 TSDF 가장 클 때 {:.1} MB), 앞 청크 점과 겹쳐 뺀 표면 점 {}, 자세 고침 {} 번 합 {:.1} ms", cm.write_count(), cm.n_points(), cm.bytes() as f64 / 1048576.0, cm.tsdf_peak as f64 / 1048576.0, cm.n_dup(), cm.n_repose, cm.t_repose * 1e3);
+            common::info!("점 지도: 청크 {} 개 · 점 {} · {:.1} MB(쌓는 청크 TSDF 가장 클 때 {:.1} MB), 앞 청크 점과 겹쳐 뺀 표면 점 {}, 자세 고침 {} 번 합 {:.1} ms, 녹인 장면 {} 개 장면당 {:.1} ms", cm.write_count(), cm.n_points(), cm.bytes() as f64 / 1048576.0, cm.tsdf_peak as f64 / 1048576.0, cm.n_dup(), cm.n_repose, cm.t_repose * 1e3, cm.n_add, cm.t_add * 1e3 / cm.n_add.max(1) as f64);
             (cm.n_points(), cm.bytes() as f64 / 1048576.0)
         });
         (n, mb, self.json())

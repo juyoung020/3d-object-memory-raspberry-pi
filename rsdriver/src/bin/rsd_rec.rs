@@ -57,17 +57,7 @@ fn main() {
             let _ = std::fs::create_dir_all(join(&out, s));
         }
     }
-    let c = &cam.calib;
-    let cj = format!(
-        "{{\n  \"driver\": \"rsdriver\",\n  \"serial\": {},\n  \"firmware\": {},\n  \"depth_intrinsics\": {},\n  \"color_intrinsics\": {},\n  \"depth_to_color\": {},\n  \"depth_unit_m\": {},\n  \"depth_png_per_m\": {}\n}}\n",
-        jstr(&c.gvd.serial),
-        jstr(&c.gvd.firmware),
-        intrin_json(&c.depth, "Brown Conrady"),
-        intrin_json(&c.color, "Inverse Brown Conrady"),
-        extrin_json(&c.depth_to_color),
-        jnum(c.depth_scale as f64),
-        jnum(cam.depth_per_m() as f64)
-    );
+    let cj = rsdriver::record::calib_json(&cam);
     let _ = std::fs::write(join(&out, "calib.json"), cj);
     let mk = |p: &str| std::fs::File::create(join(&out, p)).unwrap();
     let (mut frgb, mut fd, mut frs, mut ft) = (mk("rgb.txt"), mk("depth.txt"), mk("depth_rs.txt"), mk("frames.tsv"));
@@ -97,17 +87,8 @@ fn main() {
     }
     let fnv = |b: &[u8]| b.iter().fold(0xcbf29ce484222325u64, |h, &x| (h ^ x as u64).wrapping_mul(0x100000001b3));
     let b16 = |v: &[u16]| v.iter().fold(0xcbf29ce484222325u64, |h, x| x.to_le_bytes().iter().fold(h, |h, &b| (h ^ b as u64).wrapping_mul(0x100000001b3)));
-    // 빠른 PNG(fdeflate): 기본 압축보다 파일은 조금 크고 압축 시간은 몇 분의 일
-    fn png_fast(path: &str, px: &[u8], w: i32, h: i32, ct: image::ExtendedColorType) -> bool {
-        use image::ImageEncoder;
-        use image::codecs::png::{CompressionType, FilterType, PngEncoder};
-        let mut v = Vec::with_capacity(px.len() / 2);
-        PngEncoder::new_with_quality(&mut v, CompressionType::Fast, FilterType::Sub).write_image(px, w as u32, h as u32, ct).is_ok() && std::fs::write(path, &v).is_ok()
-    }
-    // 16 비트는 이 기계의 바이트 순서 그대로 넘김(PNG 안에서는 큰 끝, common::img::png_u16 과 같음)
-    fn u16b(v: &[u16]) -> &[u8] {
-        unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 2) }
-    }
+    use rsdriver::record::u16b;
+    let png_fast = |path: &str, px: &[u8], w: i32, h: i32, ct| rsdriver::record::png_fast(path, px, w as u32, h as u32, ct);
     // 목록 스레드: (순번, 다 쓴 장면 | None = 버린 장면)을 받아 앞 순번이 다 모이면 차례로 목록 · frames.tsv 에 씀.
     // 끝나면 (쓰기 스레드 장면당 시간 합, 최대, 쓴 장면 수)
     struct Done {

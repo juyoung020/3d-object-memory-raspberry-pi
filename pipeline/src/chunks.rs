@@ -313,11 +313,14 @@ pub struct ChunkMap {
     pub t_repose: f64,
     /// 쌓는 청크 TSDF 가 가장 컸을 때(바이트)
     pub tsdf_peak: usize,
+    /// 녹인 장면 수 · 녹이기(청크 닫기 포함)에 걸린 시간(초)
+    pub n_add: usize,
+    pub t_add: f64,
 }
 
 impl ChunkMap {
     pub fn new(vox: f64, min_obs: u8) -> ChunkMap {
-        ChunkMap { vox, min_obs, run: new_run(), chunks: vec![], next_id: 0, added: HashSet::new(), occ: HashMap::new(), n_repose: 0, t_repose: 0.0, tsdf_peak: 0 }
+        ChunkMap { vox, min_obs, run: new_run(), chunks: vec![], next_id: 0, added: HashSet::new(), occ: HashMap::new(), n_repose: 0, t_repose: 0.0, tsdf_peak: 0, n_add: 0, t_add: 0.0 }
     }
 
     pub fn has(&self, seq: u64) -> bool {
@@ -331,6 +334,7 @@ impl ChunkMap {
                 return;
             }
         }
+        let c0 = std::time::Instant::now();
         let open = self.chunks.last().is_some_and(|c| {
             c.tsdf.is_some() && c.nkf < CHUNK_KF && norm(&sub(pwc, &c.p)) < CHUNK_M && rot_angle(r, &c.r) < CHUNK_DEG.to_radians()
         });
@@ -352,6 +356,8 @@ impl ChunkMap {
         self.tsdf_peak = self.tsdf_peak.max(t.bytes());
         c.nkf += 1;
         c.ver += 1;
+        self.n_add += 1;
+        self.t_add += c0.elapsed().as_secs_f64();
     }
 
     /// above 가 참인(천장 면 근처 · 위) 점을 모든 청크에서 지움(천장을 정한 순간 그 전에 쌓인 천장 점): 지운 점(쌓는 중이면 칸) 수

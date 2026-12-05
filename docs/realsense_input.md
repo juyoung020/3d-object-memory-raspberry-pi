@@ -25,6 +25,8 @@
 
 D435 입력(rsdriver)과 녹화 도구 `rsd_rec` 이 위 값을 건다(`rsd_rec` 은 `--size`, `--fps`, `--exposure`, `--ae-cap`, `--gain`, `--emitter`, `--skip` 으로 바꿈).
 
+실시간 프로그램은 `--slam "--realsense … --record <폴더>"`(보드: `SLAM_EXTRA="--record ~/rec/<이름>" bash scripts/board_run.sh`)로 뷰어를 보면서 같은 카메라 장면을 `rsd_rec` 과 같은 폴더 꼴(rgb/ · depth/ · rgb.txt · depth.txt · depth_rs.txt · calib.json)로 녹화한다. 쓰기 스레드 하나가 장면 차례로 빠른 PNG 로 쓰고, 쓰기 줄(60 장)이 차면 그 장면만 녹화에서 빠진다(보드 111 초 1,513 장, 빠진 장면 0). 녹화는 `--rsdrec <폴더>` 로 다시 돌린다.
+
 ## 컬러 제어(rsdriver `--camera-profile`)
 
 rsdriver 는 librealsense 를 옮긴 것이므로 기본 묶음 `librealsense` 는 librealsense 2.59.1 과 같은 제어 상태로 연다. librealsense 는 흐름을 열 때 컬러 제어를 쓰지 않는다(장치 값 그대로). UVC 제어는 앞 실행이 바꾼 값이 장치에 남으므로, rsdriver 는 열 때 모든 컬러 제어를 장치 기본값으로 되돌려 "켠 직후 librealsense" 와 같게 맞춘다. 깊이 쪽은 지금처럼 이미터 켬만 쓴다.

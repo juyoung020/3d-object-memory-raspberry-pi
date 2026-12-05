@@ -13,15 +13,18 @@ pub struct RsDriverSource {
     id: i64,
     read_ms: f64,
     desc: String,
+    /// --record <폴더>: 받은 장면을 rsd_rec 꼴로 함께 녹화
+    rec: Option<rsdriver::record::Recorder>,
 }
 
 impl RsDriverSource {
-    pub fn new(w: u32, h: u32, color: (u32, u32), fps: u32, serial: &str, exposure_ms: f64, gain: i32, ae_cap_ms: f64, profile: &str) -> Result<RsDriverSource, String> {
+    pub fn new(w: u32, h: u32, color: (u32, u32), fps: u32, serial: &str, exposure_ms: f64, gain: i32, ae_cap_ms: f64, profile: &str, record: &str) -> Result<RsDriverSource, String> {
         let profile = rsdriver::camera::Profile::parse(profile)?;
         let cam = RsCamera::open(Config { width: w, height: h, color_width: color.0, color_height: color.1, fps, serial: serial.to_string(), exposure_ms, gain, ae_cap_ms, profile, ..Default::default() })?;
         let desc = cam.describe();
         crate::bufpool::enable();
-        Ok(RsDriverSource { cam, out: Output { want_gray: true, ..Default::default() }, id: 0, read_ms: 0.0, desc })
+        let rec = if record.is_empty() { None } else { Some(rsdriver::record::Recorder::new(record, &cam, 60)?) };
+        Ok(RsDriverSource { cam, out: Output { want_gray: true, ..Default::default() }, id: 0, read_ms: 0.0, desc, rec })
     }
 }
 
@@ -54,6 +57,9 @@ impl RsDriverSource {
         let depth_raw = std::mem::take(&mut self.out.aligned);
         let k = &self.cam.calib.color;
         let dpm = self.cam.depth_per_m();
+        if let Some(r) = &mut self.rec {
+            r.push(info.t_ms * 1e-3, &color, &depth_raw);
+        }
         let gray = std::mem::take(&mut self.out.gray); // YUYV→RGB 와 같은 훑기에서 채운 회색조(to_gray(&color, true) 와 같은 값)
         let (depth_mm, depth_raw) = split_depth(depth_raw, dpm); // 1000/m 이면 복사 없이 한 버퍼
         self.id += 1;

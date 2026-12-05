@@ -15,6 +15,8 @@ pub mod sync;
 #[cfg(target_os = "linux")]
 pub mod camera;
 #[cfg(target_os = "linux")]
+pub mod record;
+#[cfg(target_os = "linux")]
 pub mod v4l2;
 
 pub use calib::{Extrinsics, Intrinsics};

@@ -85,6 +85,7 @@ struct JoinHyp {
     double t;
     bool same;
     Transform X;
+    float inl;
 };
 
 // 깊이 다리: 위치 추적을 놓친 동안 깊이 점구름 ICP(점-면)로 놓치기 직전 장면부터 위치를 이어 감(위치 추적 좌표)
@@ -109,10 +110,11 @@ struct Rtab {
     double reloc_wait = 1.0;  // 놓친 뒤 이 시간(초) 동안은 같은 지도에서 다시 잡기만 시도(맡아 둔 지도에서도 이만큼 기다린 뒤 새 지도)
     double gap_join = 2.0;    // 맡은 지도를 루프 하나로 믿는 지도에 붙이는 것은 마지막 믿는 장면에서 이 시간(초) 안에 새 지도를 연 것만(오래 놓치면 그동안 돈 각도를 몰라 임시 위치가 틀림)
     // 여러 루프가 같은 옮김을 말하면 받음(옮김 크기 · 놓친 시간과 상관없이, 같은 조각 안 루프 · 맡은 조각 붙이기 각각): join_win 초 안에 맞은 점 join_inl 개 넘는
-    // 루프가 연이어 join_n 개, 지금 위치에서 서로 join_m m · join_deg° 안. 반복 구조(트롤리 선반)의 틀린 루프도 서로 맞지만 맞은 점이 적음(트롤리 되돌린 루프 최대 232, 실시간 진짜 297–587)
+    // 루프가 연이어 join_n 개, 지금 위치에서 서로 join_m m · join_deg° 안. 반복 구조(트롤리 선반)의 틀린 루프도 서로 맞지만 맞은 점이 적음(트롤리 되돌린 루프 최대 232, 실시간 진짜 297–587).
+    // 맞은 점이 join_inl_lo 개 넘는 루프는 연이어 join_n_lo 개 같으면 받음(보드 실시간: 바닥을 보다 놓친 조각이 맞은 점 230–244 인 루프 15 개가 0.42 m · 51.8° 로 같은 옮김을 말했으나 되돌려 노란색으로 남음)
     double join_win = 30.0, join_m = 0.2, join_deg = 5.0;
-    float join_inl = 250.f;
-    int join_n = 3;
+    float join_inl = 250.f, join_inl_lo = 180.f;
+    int join_n = 3, join_n_lo = 6;
     // 깊이 다리 한 단계가 이 속도(m/s · °/s)를 넘게 옮기면 잘못 맞춘 것으로 보고 잇지 않음
     double br_v = 1.5, br_w = 180.0;
     double gap_wait = 0.3;    // 장면 사이가 이 시간(초)을 넘게 빈 뒤(녹화 빈틈) 놓치면 기다리지 않고 바로 새 지도(지도 전체 루프 클로저로 찾음)
@@ -723,19 +725,20 @@ int rtab_step(void* h, const uint8_t* color, int is_rgb, const uint16_t* depth_m
                     // 같은 옮김 가설: 맞은 점이 많은 루프마다 지도 보정 바뀜 X 를 모아 두고, 같은 종류의 최근 것부터 지금 위치에서 견줘 연이어 맞는 수를 셈
                     const float inl = st(Statistics::kLoopVisual_inliers());
                     const bool hyp = same || join;
-                    int n_agree = 0;
-                    if (hyp && inl >= r.join_inl) {
+                    int n_agree = 0, n_hi = 0;
+                    if (hyp && inl >= r.join_inl_lo) {
                         while (!r.hyps.empty() && t - r.hyps.front().t > r.join_win) r.hyps.pop_front();
                         const Transform X = C1 * C0.inverse(), W = C0 * pose;
-                        r.hyps.push_back(JoinHyp{t, same, X});
+                        r.hyps.push_back(JoinHyp{t, same, X, inl});
                         for (auto it = r.hyps.rbegin(); it != r.hyps.rend(); ++it) {
                             if (it->same != same) continue;
                             const Transform D = (it->X * W).inverse() * (X * W);
                             if (D.getNorm() > r.join_m || rot_deg(D) > r.join_deg) break;
                             ++n_agree;
+                            n_hi += it->inl >= r.join_inl;
                         }
                     }
-                    const bool consensus = n_agree >= r.join_n;
+                    const bool consensus = n_hi >= r.join_n || n_agree >= r.join_n_lo;
                     const bool ok = same ? ((dm <= 0.3 + 0.05 * path + em && dd <= 10 + 0.5 * path + ed) || consensus)
                                   : join ? ((r.held_gap <= r.gap_join && dm <= 0.5 && dd <= 15) || consensus)
                                          : !r.anchored;
