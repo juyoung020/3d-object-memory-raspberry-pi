@@ -118,10 +118,10 @@ struct Rtab {
     double join_win = 30.0, join_m = 0.2, join_deg = 5.0;
     float join_inl = 250.f, join_inl_lo = 180.f;
     int join_n = 3, join_n_lo = 6;
-    // 깊이 확인: 맡은 조각을 믿는 지도에 붙이는 루프 · 같은 조각 안에서 지금 위치를 0.1 m · 5° 넘게 옮기는 루프는, 두 노드 깊이 점구름을 루프 옮김에서 시작해
+    // 깊이 확인: 다른 조각을 잇는 루프(맡은 조각 붙이기 · 맡은 조각끼리) · 같은 조각 안에서 지금 위치를 0.1 m · 5° 넘게 옮기는 루프는, 두 노드 깊이 점구름을 루프 옮김에서 시작해
     // ICP 로 맞춘 결과가 루프 옮김과 geo_m · geo_deg 안이고 ICP 맞은 비율이 geo_inl 넘을 때만 받음(확인 못 하면 받지 않음).
     // demo1205(손으로 흔든 책상, 4 번씩 재생): 확인 없이 2 번이 이중 지도(다시 본 쌍 24–29 % 가 20 cm 넘게 어긋남), 확인하면 4 번 모두 0 %.
-    // 트롤리 · 강의실 녹화는 결과 같음(docs/pose_issues.md "깊이로 루프 확인")
+    // 맡은 조각끼리도 확인 없이 받으면 0.4 m · 17° 어긋난 루프가 들어가 나중에 붙을 때 지도를 끌어감(ir_off2). 트롤리 · 강의실 녹화는 결과 같음(docs/pose_issues.md "깊이로 루프 확인")
     double geo_m = 0.05, geo_deg = 3.0;
     float geo_inl = 0.4f;
     // 깊이 다리 한 단계가 이 속도(m/s · °/s)를 넘게 옮기면 잘못 맞춘 것으로 보고 잇지 않음
@@ -719,7 +719,7 @@ int rtab_step(void* h, const uint8_t* color, int is_rgb, const uint16_t* depth_m
                     //  맡은 조각을 믿는 지도에 붙임: 짧게(gap_join 초 안) 놓친 조각이고 옮김이 0.5 m · 15° 안일 때만(오래 놓쳤으면 임시 위치를 몰라 맞는지 알 수 없음)
                     //  믿는 지도에 다른 맡은 조각을 끌어옴: 그 조각을 연 놓침을 모르므로 받지 않음
                     //  맡은 조각끼리: 받음(둘 다 계속 맡아 둠)
-                    //  위 둘째 · 첫째(옮김이 0.1 m · 5° 넘을 때)는 깊이 확인(geo_*)도 맞아야 받음
+                    //  조각 사이 루프와 같은 조각 안에서 0.1 m · 5° 넘게 옮기는 루프는 깊이 확인(geo_*)도 맞아야 받음
                     const bool same = lp0.count(to) > 0;
                     const bool join = !r.anchored && r.rtabmap.getLocalOptimizedPoses().count(r.good_id);
                     double path = 0;
@@ -760,7 +760,7 @@ int rtab_step(void* h, const uint8_t* color, int is_rgb, const uint16_t* depth_m
                         }
                     }
                     const bool geo = vm >= 0 && vm <= r.geo_m && vd <= r.geo_deg && vinl >= r.geo_inl;
-                    const bool need_geo = join || (same && (dm > 0.1 || dd > 5));
+                    const bool need_geo = !same || dm > 0.1 || dd > 5;
                     const bool hyp = same || join;
                     int n_agree = 0, n_hi = 0;
                     if (hyp && inl >= r.join_inl_lo) {
