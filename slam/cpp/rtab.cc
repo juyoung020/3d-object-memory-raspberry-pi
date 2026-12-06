@@ -30,6 +30,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -66,6 +67,8 @@ struct Shim {
     int scan_next = 1;
     std::map<int, Transform> lp0;     // 지도 갱신 전 그래프 · 제약(루프를 되돌릴 때)
     std::multimap<int, Link> k0;
+    int w0 = 0;                       // 지도 갱신 전 마지막 지도 노드 · 그 노드가 이미 가진 링크(가만히 있으면 이번 갱신이 이 노드에 합쳐짐)
+    std::set<int> w0links;
     std::unique_ptr<IMUFilter> imu_filter;
     Transform imu_local;
     std::deque<std::pair<double, IMU>> imu_recent;
@@ -200,6 +203,8 @@ void rs_reset(void* h) {
         s->good_depth = cv::Mat();
         s->lp0.clear();
         s->k0.clear();
+        s->w0 = 0;
+        s->w0links.clear();
     })
 }
 
@@ -338,6 +343,11 @@ void rs_snapshot(void* h) {
     GUARD("rs_snapshot", , {
         s->lp0 = s->rtabmap.getLocalOptimizedPoses();
         s->k0 = s->rtabmap.getLocalConstraints();
+        const Signature* w = s->rtabmap.getMemory()->getLastWorkingSignature(false);
+        s->w0 = w ? w->id() : 0;
+        s->w0links.clear();
+        if (w)
+            for (const auto& kv : w->getLinks()) s->w0links.insert(kv.first);
     })
 }
 
@@ -424,11 +434,17 @@ int rs_link(void* h, int from, int to, double* T) {
     return 1;
 }
 
+// 지금 지도 노드: 가만히 들고 있으면 RTAB-Map 이 새 노드를 앞 노드에 합쳐 버리고 앞 노드가 남음(루프 링크도 그 노드에 붙음).
+// 마지막 번호(rs_last_id)는 버려진 새 노드일 수 있음. 없으면 0
+int rs_working_id(void* h) {
+    const Signature* s = static_cast<Shim*>(h)->rtabmap.getMemory()->getLastWorkingSignature(false);
+    return s ? s->id() : 0;
+}
+
 // 루프 되돌림: 노드 cur 에 붙은 루프 · 근처 링크를 지우고 그래프 · 지도 보정을 갱신 전(rs_snapshot, C0)으로(cur 은 이웃 링크로 이어 붙임).
-// cur 이 노드로 남지 않았으면(조금만 움직여 RTAB-Map 이 지움) 그래프 · 지도 보정만 되돌림
-void rs_revert(void* h, int cur, const double* C0) {
-    Shim* s = static_cast<Shim*>(h);
-    GUARD("rs_revert", , {
+// cur 이 앞 노드에 합쳐진 노드면 그 노드가 갱신 전에 가진 링크는 남김. cur 이 노드로 남지 않았으면(조금만 움직여 RTAB-Map 이 지움) 그래프 · 지도 보정만 되돌림
+static void revert(Shim* s, int cur, const double* C0) {
+    {
         Memory* mem = const_cast<Memory*>(s->rtabmap.getMemory());
         std::multimap<int, Link> k1 = s->k0;
         std::map<int, Transform> p1 = s->lp0;
@@ -438,7 +454,7 @@ void rs_revert(void* h, int cur, const double* C0) {
             for (const auto& [o, l] : sc->getLinks()) {
                 if (l.type() == Link::kNeighbor || l.type() == Link::kNeighborMerged) {
                     if (s->lp0.count(o)) k1.insert(std::make_pair(o, l.inverse()));
-                } else if (o != cur) {
+                } else if (o != cur && !(cur == s->w0 && s->w0links.count(o))) {
                     drop.push_back(o);
                 }
             }
@@ -447,7 +463,12 @@ void rs_revert(void* h, int cur, const double* C0) {
         }
         s->rtabmap.setOptimizedPoses(p1, k1);
         s->rtabmap.*member(MapCorrTag()) = C;
-    })
+    }
+}
+
+void rs_revert(void* h, int cur, const double* C0) {
+    Shim* s = static_cast<Shim*>(h);
+    GUARD("rs_revert", , { revert(s, cur, C0); })
 }
 
 // IMU 켜기: r_ci = IMU → OpenCV 카메라 회전(3×3 행 우선, Kalibr T_cam_imu)

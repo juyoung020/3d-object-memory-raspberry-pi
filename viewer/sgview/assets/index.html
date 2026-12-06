@@ -139,14 +139,14 @@
 <div id="show"></div>
 <div id="find"><input id="f_q" type="text" autocomplete="off" spellcheck="false" placeholder="Search objects in any words · 의자, something to drink …  ( / )"><button id="f_x" title="Clear (Esc)">✕</button>
   <div id="f_out"><div id="f_note"></div><div id="f_list"></div></div></div>
-<div id="keys"><b>Drag</b><span id="k_drag">pan</span><b>Wheel</b>zoom<b>Click an object</b>see its card<b>/</b>search<b>T</b>plan<b>F</b>3D<b>Esc</b>clear<b>H</b>hide UI</div>
+<div id="keys"><b>Drag</b><span id="k_drag">pan</span><b>Wheel</b>zoom<b>Click an object</b>see its card<b>/</b>search<b>T</b>plan<b>F</b>3D (again: follow camera)<b>Esc</b>clear<b>H</b>hide UI</div>
 <div id="legend"><i class="ln" style="--c:#ff3d9a"></i>Walked path<i class="dt" style="--c:#22c55e"></i>Start</div>
 <button id="b_reset" title="Reset: re-acquire the camera pose and rebuild the map from empty" aria-label="Reset map"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/></svg></button>
 <div id="trk" role="status"></div>
 <button id="b_level" title="Level: hold the camera level, then press to turn the map so the current camera pose is horizontal" aria-label="Level the map"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 12h18"/><circle cx="12" cy="12" r="3"/></svg>Level</button>
 <div id="cam"><div class="hd">Camera</div><img id="cam_img" alt="live camera"></div>
 <div id="card"></div>
-<div id="tools"><button id="b_top" title="Floor plan: straight down, turned to the room walls (T)">Plan</button><button id="b_fit" title="3D orbit view (F)">3D</button><button id="b_demo" title="Slow auto-rotate (R)">Demo</button><button id="b_q" title="Rendering quality">High</button><button id="b_panel" title="Settings (G)">Settings</button></div>
+<div id="tools"><button id="b_top" title="Floor plan: straight down, turned to the room walls (T)">Plan</button><button id="b_fit" title="3D orbit view; press again to follow the handheld camera (F)">3D</button><button id="b_demo" title="Slow auto-rotate (R)">Demo</button><button id="b_q" title="Rendering quality">High</button><button id="b_panel" title="Settings (G)">Settings</button></div>
 <div id="panel">
   <div id="status">waiting for view.json …</div>
   <div id="hud" class="mono"></div>
@@ -2021,11 +2021,18 @@ function camFromQuery() {
   const v = q.split(",").map(Number); if (v.length !== 6 || v.some(isNaN)) return false;
   camera.position.set(v[0], v[1], v[2]); controls.target.set(v[3], v[4], v[5]); controls.update(); invalidate(); return true;
 }
-$("b_top").onclick = () => { autoFit = false; fitView(true, false); }; $("b_fit").onclick = () => { autoFit = true; if (LIVE && liveGrid && !oct.box) fitViewTo(liveGrid); else fitView(false, false); };
+// 3D 버튼: 평면도에서 누르면 3D 궤도 시점, 3D 에서 한 번 더 누르면 손카메라 따라가기(뒤 위에서, 카메라가 보는 곳을 봄), 또 누르면 궤도 시점으로
+function setChase(on) { $("c_chase").checked = on; $("c_chase").onchange(); }
+function press3D() {
+  if (!planMode && !opt("c_chase") && view && view.cam) { setChase(true); return; }
+  if (opt("c_chase")) setChase(false);
+  autoFit = true; if (LIVE && liveGrid && !oct.box) fitViewTo(liveGrid); else fitView(false, false);
+}
+$("b_top").onclick = () => { if (opt("c_chase")) setChase(false); autoFit = false; fitView(true, false); }; $("b_fit").onclick = press3D;
 addEventListener("keydown", e => {
   if (e.target.tagName === "INPUT" || e.target.tagName === "SELECT" || e.ctrlKey || e.metaKey || e.altKey) return;
   const k = e.key.toLowerCase();
-  if (k === "t") fitView(true, false); if (k === "f") fitView(false, false);
+  if (k === "t") $("b_top").onclick(); if (k === "f") press3D();
   if (k === "r") { if (planMode && !controls.autoRotate) fitView(false); setDemo(!controls.autoRotate); }
   if (k === "g") togglePanel();
   if (k === "h") document.body.classList.toggle("ui-off");
@@ -2487,19 +2494,19 @@ function updateEE() {
   return false;
 }
 function clearEE() { eeN = 0; eeLast = null; if (eeTrace) eeTrace.geometry.setDrawRange(0, 0); invalidate(); }
-// chase view: behind and above the handheld camera, looking where it looks (horizontal heading), eased
+// chase view: behind and above the handheld camera (horizontal heading), looking where it looks (heading and up/down), eased
 function stepChase(dt) {
   if (!opt("c_chase") || !view || !view.cam) return false;
   const R = view.cam.R, p = view.cam.pos, f = new THREE.Vector3(R[0][2], R[1][2], 0);
   if (f.lengthSq() < 1e-6) return false;
   f.normalize();
-  const tgt = new THREE.Vector3(p[0] + f.x * 1.2, p[1] + f.y * 1.2, Math.max(p[2] - 0.35, 0.3));
-  const pos = new THREE.Vector3(p[0] - f.x * 1.8, p[1] - f.y * 1.8, p[2] + 1.1);   // high enough that the handheld marker sits low in the frame
+  const tgt = new THREE.Vector3(p[0] + R[0][2] * 1.5, p[1] + R[1][2] * 1.5, Math.max(p[2] + R[2][2] * 1.5 - 0.35, 0.1));
+  const pos = new THREE.Vector3(p[0] - f.x * 2.4, p[1] - f.y * 2.4, p[2] + 1.4);   // high enough that the handheld marker sits low in the frame
   const k = 1 - Math.exp(-dt / 0.25);
   controls.target.lerp(tgt, k); camera.position.lerp(pos, k);
   return controls.target.distanceTo(tgt) > 1e-3 || camera.position.distanceTo(pos) > 1e-3;
 }
-$("c_chase").onchange = () => { autoFit = false; camGoal = null; if ($("c_chase").checked && planMode) setPlan(false); invalidate(); };
+$("c_chase").onchange = () => { autoFit = false; camGoal = null; $("b_fit").textContent = $("c_chase").checked ? "3D Follow" : "3D"; if ($("c_chase").checked && planMode) setPlan(false); invalidate(); };
 $("c_blend").onchange = invalidate; $("c_edl").onchange = invalidate; $("n_edl").onchange = invalidate; $("n_edltol").onchange = invalidate;
 // weak GPU (Pi 5 V3D): EDL depth shading stays on (as in v0.8.0: it is what makes the point map read as 3D surfaces; one full-screen pass);
 // the splat-blend pass (point map drawn a second time into a half-float target) stays off there. ?c_blend=1 / ?c_edl=0 override
@@ -2600,7 +2607,7 @@ function stepCamera(dt) {
   if (done) camGoal = null;
   return true;
 }
-controls.addEventListener("start", () => { autoFit = false; camGoal = null; userMoved = true; if (controls.autoRotate) setDemo(false); if (opt("c_chase")) $("c_chase").checked = false; });   // the user moved the camera: stop following
+controls.addEventListener("start", () => { autoFit = false; camGoal = null; userMoved = true; if (controls.autoRotate) setDemo(false); if (opt("c_chase")) setChase(false); });   // the user moved the camera: stop following
 
 function onPoseEvent(d) {
   poseTgt.x = d.x; poseTgt.y = d.y; poseTgt.yaw = d.yaw; poseTgt.has = true;

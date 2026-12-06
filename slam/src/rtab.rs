@@ -11,7 +11,7 @@
 use crate::app::{Args, LocalQ, Sink};
 use crate::backend::SlamBackend;
 use crate::io::{FrameSource, Prep, TumSource};
-use crate::stream::{GRAVITY, GraphNode, HELD, LOST, MAP_CORRECTED, NEW_MAP, OutFrame};
+use crate::stream::{GRAVITY, GraphNode, HELD, LOST, MAP_CORRECTED, NEW_MAP, OutFrame, UNCERTAIN};
 use crate::{Features, Frame};
 use nalgebra::{Matrix3, Matrix6, Rotation3, SymmetricEigen, Vector3, Vector6};
 use std::collections::{BTreeMap, VecDeque};
@@ -62,6 +62,7 @@ unsafe extern "C" {
     fn rs_poses(h: *mut c_void, ids: *mut c_int, t: *mut f64, cap: c_int) -> c_int;
     fn rs_stamp(h: *mut c_void, id: c_int, t: *mut f64) -> c_int;
     fn rs_link(h: *mut c_void, from: c_int, to: c_int, t: *mut f64) -> c_int;
+    fn rs_working_id(h: *mut c_void) -> c_int;
     fn rs_revert(h: *mut c_void, cur: c_int, c0: *const f64);
     fn rs_set_imu(h: *mut c_void, r_ci: *const f64);
     fn rs_imu(h: *mut c_void, t: f64, gx: f64, gy: f64, gz: f64, ax: f64, ay: f64, az: f64) -> c_int;
@@ -310,6 +311,14 @@ struct Logic {
     geo_m: f64,
     geo_deg: f64,
     geo_inl: f32,
+    /// 맡은 조각 붙이기 느슨한 확인: 깊이 확인이 jl_m · jl_deg 안(맞은 비율 geo_inl 넘음)이고 맞은 점 jl_inl 넘는 루프가 연이어 jl_n 개 같은 옮김이면 받음.
+    /// 놓친 뒤 시작 자리에 다시 올려 둘 때 처음과 조금 다른 자리 · 방향이면 두 점구름이 덜 겹쳐 ICP 회전이 13–17° 어긋남(desk1206b: 맞은 점 70 루프 10 개가 0.74 m · 62.6° 로 같은 옮김)
+    jl_m: f64,
+    jl_deg: f64,
+    jl_inl: f32,
+    jl_n: i32,
+    /// 놓친 지 이 시간(초) 안인 조각만(demo1205: 38 초 맡은 조각은 깊이로도 맞는 루프 3 개로 붙여도 조각 안이 틀어져 있어 18–62 % 가 이중 지도)
+    jl_gap: f64,
     /// 깊이 다리 한 단계가 이 속도(m/s · °/s)를 넘게 옮기면 잘못 맞춘 것으로 보고 잇지 않음
     br_v: f64,
     br_w: f64,
@@ -317,6 +326,9 @@ struct Logic {
     gap_wait: f64,
     /// 장면 사이 위치가 이 속도(m/s)를 넘게 옮겨지면 잘못 맞춘 것으로 보고 놓침 처리(손에 든 카메라)
     max_speed: f64,
+    /// 위치 추적 맞은 점이 이 수 아래인 장면은 위치만(지도 · 물체에 넣지 않음): 빠르게 돌려 번진 장면은 맞은 점 20–60 으로 위치가 틀린 채 지나가
+    /// 그 깊이가 같은 면을 두 겹으로 남김(desk1206: 51 · 59.7 초 장면이 1.5 m 어긋나게 쌓임, 맞은 점 80 아래는 전체의 5 %)
+    unc_inl: i32,
     /// 깊이 다리: br_max 초 안에 위치 추적이 다시 시작하고, 모든 단계에서 ICP 맞은 비율 ≥ br_inl · 방향(위 축 회전) 정보 ≥ br_rot(m², 점당) · 구조 복잡도 ≥ br_cplx 이면 그 위치에서 같은 지도로 이어 감.
     /// 정보 행렬 고윳값이 br_weak_rot(회전, m²) · br_weak_t(이동, 합 1 비율)보다 작은 축은 추측에 묶음. 추측 = 회전 등속 · 이동은 등속 × br_tv(0 = 멈춤:
     /// 놓치기 직전 흔들린 장면의 이동 속도가 틀려 등속이면 1.1 초 다리 이동 오차 0.64 m, 멈춤이면 0.26 m)
@@ -378,6 +390,8 @@ struct Logic {
     held_nodes: BTreeMap<i32, i64>,
     /// 맡은 조각 → 믿는 지도 가설(맡은 좌표가 지도 보정으로 바뀌면 같이 옮김)
     hyps: VecDeque<JoinHyp>,
+    /// 맡은 조각 붙이기 가설 중 깊이 확인이 느슨하게 맞은 것(jl_m · jl_deg 안)
+    loose: VecDeque<JoinHyp>,
     /// 깊이 다리 뒤 첫 노드 id → 다리 불확실성(m, °): 루프 문턱이 그만큼 더 받아 줌
     br_nodes: BTreeMap<i32, (f64, f64)>,
     /// 지도 노드 id → 깊이 점구름(연결부 번호): 루프를 깊이로 확인
@@ -422,10 +436,16 @@ impl Logic {
             geo_m: 0.05,
             geo_deg: 3.0,
             geo_inl: 0.4,
+            jl_m: 0.1,
+            jl_deg: 20.0,
+            jl_inl: 60.0,
+            jl_n: 3,
+            jl_gap: 10.0,
             br_v: 1.5,
             br_w: 180.0,
             gap_wait: 0.3,
             max_speed: 5.0,
+            unc_inl: 80,
             br_max: 3.0,
             br_inl: 0.3,
             br_rot: 0.02,
@@ -474,6 +494,7 @@ impl Logic {
             sent_nodes: BTreeMap::new(),
             held_nodes: BTreeMap::new(),
             hyps: VecDeque::new(),
+            loose: VecDeque::new(),
             br_nodes: BTreeMap::new(),
             node_scans: BTreeMap::new(),
             br_sig: (0.0, 0.0),
@@ -527,6 +548,7 @@ impl Logic {
         self.br_reset = false;
         self.sent_nodes.clear();
         self.hyps.clear();
+        self.loose.clear();
         self.br_nodes.clear();
         self.node_scans.clear();
         self.br_sig_pending = false;
@@ -1012,7 +1034,9 @@ impl Logic {
                 self.cov_acc = None;
             }
             let cur = self.last_id();
-            if node && cur > 0 {
+            // 남은 지도 노드(가만히 있어 새 노드가 앞 노드에 합쳐졌으면 앞 노드, 점구름도 그 노드 것을 그대로 둠)
+            let kept = unsafe { rs_working_id(h) };
+            if node && cur > 0 && kept == cur {
                 let sc = unsafe { rs_scan(h, 0) };
                 if let Some(old) = self.node_scans.insert(cur, sc) {
                     unsafe { rs_scan_free(h, old) };
@@ -1062,16 +1086,34 @@ impl Logic {
                     }
                 }
                 // 깊이 확인: 루프 옮김에서 시작해 두 노드 깊이 점구름을 ICP 로 맞춰, 사진 특징이 말한 옮김과 얼마나 다른지
-                let (mut vm, mut vd, mut vinl) = (-1.0, -1.0, 0f32);
-                if let (Some(&a), Some(&b)) = (self.node_scans.get(&cur), self.node_scans.get(&to)) {
+                let (mut vm, mut vd, mut vinl, mut vcx) = (-1.0, -1.0, 0f32, 0f32);
+                // 못 한 까닭(로그)
+                let mut why = String::new();
+                // 루프 링크를 가진 노드 = 남은 지도 노드(이번 노드, 또는 이번 노드를 합친 앞 노드): 그 노드의 점구름 · 링크로 맞춤
+                let mut from = None;
+                if let Some(&sk) = self.node_scans.get(&kept) {
                     let mut g = [0.0; 12];
-                    if unsafe { rs_link(h, cur, to, g.as_mut_ptr()) } != 0 {
-                        let g = Tf(g);
-                        if let (Some(tr), ri, _, _) = self.icp(a, b, &g) {
-                            let dd2 = g.inv() * tr;
-                            (vm, vd, vinl) = (dd2.norm(), dd2.rot_deg(), ri);
-                        }
+                    if unsafe { rs_link(h, kept, to, g.as_mut_ptr()) } != 0 {
+                        from = Some((kept, sk, Tf(g)));
                     }
+                }
+                if let Some(&b) = self.node_scans.get(&to) {
+                    if let Some((k, a, g)) = from {
+                        if k != cur {
+                            why = format!("합친 노드 {k}");
+                        }
+                        match self.icp(a, b, &g) {
+                            (Some(tr), ri, cx, _) => {
+                                let dd2 = g.inv() * tr;
+                                (vm, vd, vinl, vcx) = (dd2.norm(), dd2.rot_deg(), ri, cx);
+                            }
+                            (None, ri, _, m) => why = format!("ICP 실패 {ri:.2}: {m}"),
+                        }
+                    } else {
+                        why = "링크 없음".into();
+                    }
+                } else {
+                    why = "맞은 노드 점구름 없음".into();
                 }
                 let geo = vm >= 0.0 && vm <= self.geo_m && vd <= self.geo_deg && vinl >= self.geo_inl;
                 let need_geo = !same || dm > 0.1 || dd > 5.0;
@@ -1096,8 +1138,24 @@ impl Logic {
                         n_hi += (it.inl >= self.join_inl) as i32;
                     }
                 }
+                let mut n_loose = 0;
+                if join && self.held_gap <= self.jl_gap && inl >= self.jl_inl && vm >= 0.0 && vm <= self.jl_m && vd <= self.jl_deg && vinl >= self.geo_inl {
+                    while self.loose.front().is_some_and(|x| t - x.t > self.join_win) {
+                        self.loose.pop_front();
+                    }
+                    let (x, w) = (c1m * c0.inv(), c0 * pose);
+                    self.loose.push_back(JoinHyp { t, same, x, inl });
+                    for it in self.loose.iter().rev() {
+                        let dx = (it.x * w).inv() * (x * w);
+                        if dx.norm() > self.join_m || dx.rot_deg() > self.join_deg {
+                            break;
+                        }
+                        n_loose += 1;
+                    }
+                }
+                let loose_ok = n_loose >= self.jl_n;
                 let consensus = n_hi >= self.join_n || (n_agree >= self.join_n_lo && (same || self.held_gap <= self.gap_agree));
-                let ok = (!need_geo || geo)
+                let ok = loose_ok || (!need_geo || geo)
                     && if same {
                         (dm <= 0.3 + 0.05 * path + em && dd <= 10.0 + 0.5 * path + ed) || consensus
                     } else if join {
@@ -1107,6 +1165,7 @@ impl Logic {
                     };
                 if consensus {
                     self.hyps.clear();
+                    self.loose.clear();
                 }
                 let mut ts = 0.0;
                 let to_t = if unsafe { rs_stamp(h, to, &mut ts) } != 0 { ts - self.t_first } else { 0.0 };
@@ -1131,13 +1190,13 @@ impl Logic {
                         0.0
                     },
                     if nb > 0 { format!(", 깊이 다리 {nb} 번(+{em:.2} m · {ed:.0}°)") } else { String::new() },
-                    if hyp { format!(", 같은 옮김 연이어 {n_agree} 개{}", if consensus { "(여럿이 같은 옮김 → 받음)" } else { "" }) } else { String::new() },
-                    if vm >= 0.0 { format!(", 깊이 확인 {vm:.2} m · {vd:.1}° · 맞은 비율 {vinl:.2}{}", if geo { "" } else { "(어긋남)" }) } else { ", 깊이 확인 못 함".to_string() },
+                    if hyp { format!(", 같은 옮김 연이어 {n_agree} 개 · 느슨히 맞은 {n_loose} 개{}", if consensus { "(여럿이 같은 옮김 → 받음)" } else { "" }) } else { String::new() },
+                    if vm >= 0.0 { format!(", 깊이 확인 {vm:.2} m · {vd:.1}° · 맞은 비율 {vinl:.2} · 복잡도 {vcx:.3}{}{}", if geo { "" } else { "(어긋남)" }, if why.is_empty() { String::new() } else { format!("({why})") }) } else { format!(", 깊이 확인 못 함({why})") },
                     if ok { "받음" } else { "되돌림" }
                 );
                 if !ok {
-                    // 이번 노드에 붙은 루프 · 근처 링크를 지우고 그래프 · 지도 보정을 갱신 전으로
-                    unsafe { rs_revert(h, cur, c0.0.as_ptr()) };
+                    // 링크를 가진 노드(이번 노드, 또는 이번 노드를 합친 앞 노드)에 이번 갱신이 붙인 루프 · 근처 링크를 지우고 그래프 · 지도 보정을 갱신 전으로
+                    unsafe { rs_revert(h, kept, c0.0.as_ptr()) };
                     looped = false;
                     self.n_gated += 1;
                 }
@@ -1149,6 +1208,7 @@ impl Logic {
             if !self.anchored && lp.contains_key(&self.good_id) {
                 self.anchored = true;
                 self.hyps.clear();
+                self.loose.clear();
                 eprintln!("slam: 장면 {} 이전 지도와 다시 이어짐", self.n);
             }
             if self.anchored && lp.contains_key(&last) {
@@ -1193,6 +1253,7 @@ impl Logic {
         }
         if new_map {
             self.hyps.clear();
+            self.loose.clear();
         }
         let lost = pose.is_null() || info.lost || new_map || !self.anchored;
         self.n_lost += (pose.is_null() || info.lost) as i64; // 위치 추적이 위치를 못 낸 장면만(맡아 둔 지도에서 위치가 나온 장면은 놓침 아님)
@@ -1225,7 +1286,8 @@ impl Logic {
         }
 
         let held = !self.anchored && !pose.is_null() && !info.lost && !new_map && self.held_nodes.contains_key(&self.held_last);
-        out.flags = if lost { LOST } else { 0 } | if new_map { NEW_MAP } else { 0 } | if corrected { MAP_CORRECTED } else { 0 } | if held { HELD } else { 0 } | if self.n_imu > 0 { GRAVITY } else { 0 };
+        out.flags = if lost { LOST } else { 0 } | if new_map { NEW_MAP } else { 0 } | if corrected { MAP_CORRECTED } else { 0 } | if held { HELD } else { 0 } | if self.n_imu > 0 { GRAVITY } else { 0 }
+            | if !lost && info.inliers < self.unc_inl { UNCERTAIN } else { 0 };
         out.map_id = self.map_id;
         out.looped = looped;
         out.features = info.features;
