@@ -311,6 +311,9 @@ struct Logic {
     geo_m: f64,
     geo_deg: f64,
     geo_inl: f32,
+    /// 깊이 확인을 통과하고 ICP 복잡도가 이 값 넘는(점구름이 회전 · 이동을 다 정함) 같은 조각 안 루프는 지금 위치 옮김 크기 문턱(0.3 m · 10° + 지나온 길)을 넘어도 받음.
+    /// desk1207a: 문 쪽을 보다 빠르게 돌린 뒤 다시 본 78.2 초 루프가 깊이로 2 cm · 0.5° 안(복잡도 0.71)인데 14° 를 옮겨야 해 되돌려져, 65–80 초 장면이 10–16 cm 어긋난 채 남음
+    geo_cx: f32,
     /// 맡은 조각 붙이기 느슨한 확인: 깊이 확인이 jl_m · jl_deg 안(맞은 비율 geo_inl 넘음)이고 맞은 점 jl_inl 넘는 루프가 연이어 jl_n 개 같은 옮김이면 받음.
     /// 놓친 뒤 시작 자리에 다시 올려 둘 때 처음과 조금 다른 자리 · 방향이면 두 점구름이 덜 겹쳐 ICP 회전이 13–17° 어긋남(desk1206b: 맞은 점 70 루프 10 개가 0.74 m · 62.6° 로 같은 옮김)
     jl_m: f64,
@@ -448,6 +451,7 @@ impl Logic {
             geo_m: 0.05,
             geo_deg: 3.0,
             geo_inl: 0.4,
+            geo_cx: 0.5,
             jl_m: 0.1,
             jl_deg: 20.0,
             jl_inl: 60.0,
@@ -1192,7 +1196,7 @@ impl Logic {
                 let consensus = n_hi >= self.join_n || (n_agree >= self.join_n_lo && (same || self.held_gap <= self.gap_agree));
                 let ok = loose_ok || (!need_geo || geo)
                     && if same {
-                        (dm <= 0.3 + 0.05 * path + em && dd <= 10.0 + 0.5 * path + ed) || consensus
+                        (dm <= 0.3 + 0.05 * path + em && dd <= 10.0 + 0.5 * path + ed) || consensus || (geo && vcx > self.geo_cx)
                     } else if join {
                         (self.held_gap <= self.gap_join && dm <= 0.5 && dd <= 15.0) || consensus
                     } else {
