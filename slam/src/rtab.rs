@@ -316,6 +316,9 @@ struct Logic {
     geo_cx: f32,
     /// 맞은 점이 이 수 아래인 루프는 옮김이 작아도 깊이 확인을 거침(desk1207a: 맞은 점 30 · ICP 실패 루프, 36 · 깊이 9 cm 어긋난 루프가 옮김이 작다는 까닭으로 들어감)
     geo_need_inl: f32,
+    /// 평평한 장면(ICP 복잡도 jv_cx 아래)은 깊이 확인을 이동만으로: 면 안쪽 회전을 ICP 가 정하지 못함. 맞은 점 이 수 넘는 루프만
+    /// (desk1207b: 시작 자리 모니터 앞으로 돌아와 맞은 점 310 루프가 깊이로 이동 4 cm 안인데 회전 5.9° 어긋남으로 5 초 동안 되돌려져, 받는 순간 z 가 16 cm 뚝 떨어짐)
+    geo_flat_inl: f32,
     /// 맡은 조각 붙이기 느슨한 확인: 깊이 확인이 jl_m · jl_deg 안(맞은 비율 geo_inl 넘음)이고 맞은 점 jl_inl 넘는 루프가 연이어 jl_n 개 같은 옮김이면 받음.
     /// 놓친 뒤 시작 자리에 다시 올려 둘 때 처음과 조금 다른 자리 · 방향이면 두 점구름이 덜 겹쳐 ICP 회전이 13–17° 어긋남(desk1206b: 맞은 점 70 루프 10 개가 0.74 m · 62.6° 로 같은 옮김)
     jl_m: f64,
@@ -470,6 +473,7 @@ impl Logic {
             geo_inl: 0.4,
             geo_cx: 0.5,
             geo_need_inl: 60.0,
+            geo_flat_inl: 150.0,
             jl_m: 0.1,
             jl_deg: 20.0,
             jl_inl: 60.0,
@@ -1174,7 +1178,8 @@ impl Logic {
                 } else {
                     why = "맞은 노드 점구름 없음".into();
                 }
-                let geo = vm >= 0.0 && vm <= self.geo_m && vd <= self.geo_deg && vinl >= self.geo_inl;
+                let flat_rot = vcx < self.jv_cx && inl >= self.geo_flat_inl;
+                let geo = vm >= 0.0 && vm <= self.geo_m && (vd <= self.geo_deg || flat_rot) && vinl >= self.geo_inl;
                 let need_geo = !same || dm > 0.1 || dd > 5.0 || inl < self.geo_need_inl;
                 // 같은 옮김 가설: 맞은 점이 많은 루프마다 지도 보정 바뀜 X 를 모아 두고, 같은 종류의 최근 것부터 지금 위치에서 견줘 연이어 맞는 수를 셈
                 let hyp = same || join;
