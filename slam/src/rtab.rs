@@ -329,6 +329,10 @@ struct Logic {
     /// 위치 추적 맞은 점이 이 수 아래인 장면은 위치만(지도 · 물체에 넣지 않음): 빠르게 돌려 번진 장면은 맞은 점 20–60 으로 위치가 틀린 채 지나가
     /// 그 깊이가 같은 면을 두 겹으로 남김(desk1206: 51 · 59.7 초 장면이 1.5 m 어긋나게 쌓임, 맞은 점 80 아래는 전체의 5 %)
     unc_inl: i32,
+    /// 그런 장면 뒤 이 시간(초)까지도 위치만: 놓치기 전 맞은 점 30–70 · 100 넘는 장면이 번갈아 나오는 동안 100 넘는 장면도 틀린 위치(desk1206c 253 초)
+    unc_hold: f64,
+    /// 이 시각까지 위치만
+    unc_until: f64,
     /// 깊이 다리: br_max 초 안에 위치 추적이 다시 시작하고, 모든 단계에서 ICP 맞은 비율 ≥ br_inl · 방향(위 축 회전) 정보 ≥ br_rot(m², 점당) · 구조 복잡도 ≥ br_cplx 이면 그 위치에서 같은 지도로 이어 감.
     /// 정보 행렬 고윳값이 br_weak_rot(회전, m²) · br_weak_t(이동, 합 1 비율)보다 작은 축은 추측에 묶음. 추측 = 회전 등속 · 이동은 등속 × br_tv(0 = 멈춤:
     /// 놓치기 직전 흔들린 장면의 이동 속도가 틀려 등속이면 1.1 초 다리 이동 오차 0.64 m, 멈춤이면 0.26 m)
@@ -446,6 +450,8 @@ impl Logic {
             gap_wait: 0.3,
             max_speed: 5.0,
             unc_inl: 80,
+            unc_hold: 1.0,
+            unc_until: f64::NEG_INFINITY,
             br_max: 3.0,
             br_inl: 0.3,
             br_rot: 0.02,
@@ -1285,9 +1291,12 @@ impl Logic {
             }
         }
 
+        if lost || info.inliers < self.unc_inl {
+            self.unc_until = t + self.unc_hold;
+        }
         let held = !self.anchored && !pose.is_null() && !info.lost && !new_map && self.held_nodes.contains_key(&self.held_last);
         out.flags = if lost { LOST } else { 0 } | if new_map { NEW_MAP } else { 0 } | if corrected { MAP_CORRECTED } else { 0 } | if held { HELD } else { 0 } | if self.n_imu > 0 { GRAVITY } else { 0 }
-            | if !lost && info.inliers < self.unc_inl { UNCERTAIN } else { 0 };
+            | if !lost && t < self.unc_until { UNCERTAIN } else { 0 };
         out.map_id = self.map_id;
         out.looped = looped;
         out.features = info.features;
