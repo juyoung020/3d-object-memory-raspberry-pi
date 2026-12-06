@@ -242,7 +242,7 @@ mod engine {
     fn map_proc(slam: &mut Slam, ext: &Extractor, mut inp: Box<NodeInput>, forced: i32, job: u64, node: bool, raw: Option<Box<RawNode>>, d2: &Mutex<(Vec<MapSt>, Vec<(u64, i32)>, Vec<KfOut>)>) {
         let mut kf = None;
         if let Some(r) = raw {
-            let fr = Frame { id: 0, t: inp.stamp, gray: r.gray, color: Vec::new(), color_is_rgb: true, depth_mm: r.depth, depth_raw: Default::default(), depth_per_m: 1000.0, cam: r.cam };
+            let fr = Frame { id: 0, t: inp.stamp, gray: r.gray, color: Vec::new(), color_is_rgb: true, depth_mm: r.depth, depth_raw: Default::default(), depth_per_m: 1000.0, cam: r.cam, track: None };
             let feats = ext.extract(&fr);
             inp.features = NodeFeatures {
                 kps: feats.kps.iter().map(|k| Kp { x: k.x, y: k.y, size: k.size, angle: k.angle, response: k.response, octave: k.octave, class_id: -1 }).collect(),
@@ -790,7 +790,7 @@ mod engine {
         /// 회색조는 이 뒤 쓰지 않아 옮김. mm 깊이는 스트림으로 보낼 원본이 따로 있으면 옮기고, 같은 버퍼면(1000/m) 스트림과 나눠 듦(Arc)
         pub fn make_ref(&self, f: &mut Frame) -> RefSig {
             let depth_mm = if f.depth_raw.is_empty() { f.depth_mm.clone() } else { std::mem::take(&mut f.depth_mm) }; // 같은 버퍼면 나눠 듦(복사 없음)
-            let frame = Frame { id: f.id, t: f.t, gray: std::mem::take(&mut f.gray), color: Vec::new(), color_is_rgb: f.color_is_rgb, depth_mm, depth_raw: Default::default(), depth_per_m: f.depth_per_m, cam: f.cam.clone() };
+            let frame = Frame { id: f.id, t: f.t, gray: std::mem::take(&mut f.gray), color: Vec::new(), color_is_rgb: f.color_is_rgb, depth_mm, depth_raw: Default::default(), depth_per_m: f.depth_per_m, cam: f.cam.clone(), track: None };
             RefSig { frame, feats: None, ids: None }
         }
 

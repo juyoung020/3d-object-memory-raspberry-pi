@@ -1,4 +1,5 @@
 //! 장면 녹화(rsd_rec 와 같은 폴더 꼴): rgb/<t>.png · depth/<t>.png(컬러에 정렬한 깊이 원본 값) · rgb.txt · depth.txt · depth_rs.txt · calib.json.
+//! 카메라가 적외선을 함께 받으면 왼쪽 적외선 mav0/cam0/data/<ns>.png · 정렬 전 깊이 depth_raw/<t>.png · ir_times.txt · depth_raw.txt 도(rsd_rec --ir --raw 와 같은 꼴).
 //! 실시간 프로그램(`ondevice slam --realsense --record <폴더>`)이 카메라 장면을 그대로 넘기면 쓰기 스레드가 PNG 로 쓴다.
 //! 쓰기 줄이 꽉 차면(디스크가 못 따라감) 그 장면은 버리고 센다(카메라 · 처리는 멈추지 않음).
 use crate::camera::Camera;
@@ -37,6 +38,8 @@ struct Job {
     t: f64,
     rgb: Vec<u8>,
     depth: Vec<u16>,
+    /// 왼쪽 적외선 · 정렬 전 깊이(깊이 크기)
+    ir: Option<(Vec<u8>, Vec<u16>)>,
 }
 
 pub struct Recorder {
@@ -51,13 +54,16 @@ pub struct Recorder {
 impl Recorder {
     /// 폴더를 만들고 calib.json 을 씀. 쓰기 스레드 하나가 장면 차례로 PNG · 목록을 씀(줄 queue 장)
     pub fn new(dir: &str, cam: &Camera, queue: usize) -> Result<Recorder, String> {
-        for s in ["rgb", "depth"] {
+        let ir = cam.cfg.ir;
+        for s in ["rgb", "depth"].into_iter().chain(ir.then_some(["depth_raw", "mav0/cam0/data"]).into_iter().flatten()) {
             std::fs::create_dir_all(join(dir, s)).map_err(|e| format!("{dir}/{s}: {e}"))?;
         }
         std::fs::write(join(dir, "calib.json"), calib_json(cam)).map_err(|e| format!("{dir}/calib.json: {e}"))?;
         let mk = |p: &str| std::fs::File::create(join(dir, p)).map_err(|e| format!("{dir}/{p}: {e}"));
         let (mut frgb, mut fd, mut frs) = (mk("rgb.txt")?, mk("depth.txt")?, mk("depth_rs.txt")?);
+        let (mut fir, mut fraw) = if ir { (Some(mk("ir_times.txt")?), Some(mk("depth_raw.txt")?)) } else { (None, None) };
         let (w, h) = cam.cfg.color_size();
+        let (dw, dh) = (cam.cfg.width, cam.cfg.height);
         let (tx, rx) = std::sync::mpsc::sync_channel::<Job>(queue);
         let d = dir.to_string();
         let writer = std::thread::spawn(move || {
@@ -66,6 +72,20 @@ impl Recorder {
                 let tc = format!("{:.6}", j.t);
                 let ok = png_fast(&join(&d, &format!("rgb/{tc}.png")), &j.rgb, w, h, image::ExtendedColorType::Rgb8)
                     && png_fast(&join(&d, &format!("depth/{tc}.png")), u16b(&j.depth), w, h, image::ExtendedColorType::L16);
+                let ok = ok
+                    && match (&j.ir, &mut fir, &mut fraw) {
+                        (Some((g, raw)), Some(fi), Some(fr)) => {
+                            let ns = format!("{:.0}", j.t * 1e9);
+                            let ok = png_fast(&join(&d, &format!("mav0/cam0/data/{ns}.png")), g, dw, dh, image::ExtendedColorType::L8)
+                                && png_fast(&join(&d, &format!("depth_raw/{tc}.png")), u16b(raw), dw, dh, image::ExtendedColorType::L16);
+                            if ok {
+                                let _ = writeln!(fi, "{ns}");
+                                let _ = writeln!(fr, "{tc} depth_raw/{tc}.png");
+                            }
+                            ok
+                        }
+                        _ => true,
+                    };
                 if ok {
                     let _ = writeln!(frgb, "{tc} rgb/{tc}.png");
                     let _ = writeln!(fd, "{tc} depth/{tc}.png");
@@ -78,10 +98,10 @@ impl Recorder {
         Ok(Recorder { tx: Some(tx), writer: Some(writer), w, h, dropped: 0, dir: dir.to_string() })
     }
 
-    /// 장면 하나(t = 초, rgb = RGB8, depth = 컬러에 정렬한 깊이 원본 값)를 복사해 쓰기 줄에 넣음
-    pub fn push(&mut self, t: f64, rgb: &[u8], depth: &[u16]) {
+    /// 장면 하나(t = 초, rgb = RGB8, depth = 컬러에 정렬한 깊이 원본 값, ir = 왼쪽 적외선 · 정렬 전 깊이)를 복사해 쓰기 줄에 넣음
+    pub fn push(&mut self, t: f64, rgb: &[u8], depth: &[u16], ir: Option<(&[u8], &[u16])>) {
         let n = (self.w * self.h) as usize;
-        let job = Job { t, rgb: rgb[..n * 3].to_vec(), depth: depth[..n].to_vec() };
+        let job = Job { t, rgb: rgb[..n * 3].to_vec(), depth: depth[..n].to_vec(), ir: ir.map(|(g, d)| (g.to_vec(), d.to_vec())) };
         if let Some(tx) = &self.tx
             && tx.try_send(job).is_err()
         {

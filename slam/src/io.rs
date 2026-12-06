@@ -109,6 +109,9 @@ pub struct TumSource {
     /// 흐림 시험: 노출(초) 동안 각속도만큼 번진 영상(각속도 = 장면 시각 → 카메라 광학 축 rad/s)
     pub blur: Option<(f64, Box<dyn Fn(f64) -> Option<[f32; 4]> + Send>)>,
     pub n_blur: Arc<AtomicUsize>,
+    /// 위치 추적 영상(rsd_rec --ir --raw 녹화): (시각, 왼쪽 적외선, 정렬 전 깊이) · 그 카메라
+    ir: Vec<(f64, String, String)>,
+    ir_cam: Option<Camera>,
 }
 
 /// 흐림 시험: 화면 중심 점이 노출 동안 움직이는 선(각속도 ω(광학 축) × 초점 거리 × 노출) 위 화소를 고르게 평균(RGB)
@@ -169,7 +172,16 @@ impl TumSource {
         }
         // rsd_rec 녹화 폴더: calib.json 의 컬러 보정·깊이 배율
         let mut depth_per_m = 5000.0f32;
+        let (mut ir, mut ir_cam) = (Vec::new(), None);
         if let Ok(j) = std::fs::read_to_string(format!("{dir}/calib.json")) {
+            // 적외선 왼쪽(mav0/cam0, ir_times.txt 의 ns 이름) · 정렬 전 깊이(depth_raw.txt) 가 함께 녹화돼 있으면 위치 추적은 그것으로
+            if let (Ok(ns), Ok(raw)) = (std::fs::read_to_string(format!("{dir}/ir_times.txt")), read_list(&format!("{dir}/depth_raw.txt"))) {
+                let ns: Vec<&str> = ns.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+                if let (true, Some(c)) = (ns.len() == raw.len() && !raw.is_empty(), ir_calib(&j)) {
+                    ir = ns.iter().zip(raw).map(|(n, (t, p))| (t, format!("mav0/cam0/data/{n}.png"), p)).collect();
+                    ir_cam = Some(c);
+                }
+            }
             let num = |key: &str, from: usize| -> Option<f64> {
                 let i = j[from..].find(&format!("\"{key}\":"))? + from + key.len() + 3;
                 j[i..].trim_start().split(|c: char| c == ',' || c == '}' || c.is_whitespace()).next()?.parse().ok()
@@ -183,7 +195,7 @@ impl TumSource {
                 }
             }
         }
-        Ok(TumSource { dir: dir.to_string(), rate, rgb, depth, i: 0, skipped: Arc::new(AtomicUsize::new(0)), k, depth_per_m, read_ms: 0.0, start: None, clock: Default::default(), no_sleep: false, id: 0, drop: Vec::new(), n_drop: Default::default(), blur: None, n_blur: Default::default() })
+        Ok(TumSource { dir: dir.to_string(), rate, rgb, depth, i: 0, skipped: Arc::new(AtomicUsize::new(0)), k, depth_per_m, read_ms: 0.0, start: None, clock: Default::default(), no_sleep: false, id: 0, drop: Vec::new(), n_drop: Default::default(), blur: None, n_blur: Default::default(), ir, ir_cam })
     }
     /// 재생 시계(첫 장면을 낼 때 정해짐)
     pub fn clock(&self) -> Arc<std::sync::OnceLock<(f64, Instant)>> {
@@ -203,15 +215,62 @@ impl TumSource {
 
     /// 시각 t 에 가장 가까운 깊이(memmap tum.rs kinect_depth 와 같은 짝)
     fn pair(&self, t: f64) -> usize {
-        let d = &self.depth;
-        let mut j = d.partition_point(|x| x.0 < t);
-        if j >= d.len() {
-            j = d.len() - 1;
-        } else if j > 0 && (d[j].0 - t).abs() >= (t - d[j - 1].0).abs() {
-            j -= 1;
-        }
-        j
+        nearest(&self.depth, t, |x| x.0)
     }
+
+    /// 시각 t 의 위치 추적 영상(적외선 녹화가 아니면 None)
+    fn track(&self, t: f64) -> Result<Option<crate::Track>, String> {
+        let Some(cam) = &self.ir_cam else { return Ok(None) };
+        let (_, ip, dp) = &self.ir[nearest(&self.ir, t, |x| x.0)];
+        let (gp, dp2) = (format!("{}/{ip}", self.dir), format!("{}/{dp}", self.dir));
+        let (gi, di) = rayon::join(|| read_png(&gp), || read_png(&dp2));
+        match (gi?, di?) {
+            (image::DynamicImage::ImageLuma8(g), image::DynamicImage::ImageLuma16(d)) if g.width() == cam.width && d.width() == cam.width => {
+                Ok(Some(crate::Track { gray: g.into_raw(), depth_mm: depth_to_mm(&d.into_raw(), self.depth_per_m), cam: cam.clone() }))
+            }
+            _ => Err(format!("적외선 장면 읽기 실패: {ip}")),
+        }
+    }
+}
+
+/// 시각 순 목록에서 t 에 가장 가까운 칸
+fn nearest<T>(d: &[T], t: f64, at: impl Fn(&T) -> f64) -> usize {
+    let mut j = d.partition_point(|x| at(x) < t);
+    if j >= d.len() {
+        j = d.len() - 1;
+    } else if j > 0 && (at(&d[j]) - t).abs() >= (t - at(&d[j - 1])).abs() {
+        j -= 1;
+    }
+    j
+}
+
+/// calib.json 의 깊이(= 왼쪽 적외선) 내부값과 depth_to_color 로 위치 추적 카메라
+fn ir_calib(j: &str) -> Option<Camera> {
+    let arr = |key: &str| -> Option<Vec<f64>> {
+        let i = j.find(&format!("\"{key}\""))?;
+        let a = j[i..].find('[')? + i + 1;
+        let b = j[a..].find(']')? + a;
+        j[a..b].split(',').map(|v| v.trim().parse().ok()).collect()
+    };
+    let num = |key: &str, from: usize| -> Option<f64> {
+        let i = j[from..].find(&format!("\"{key}\":"))? + from + key.len() + 3;
+        j[i..].trim_start().split(|c: char| c == ',' || c == '}' || c.is_whitespace()).next()?.parse().ok()
+    };
+    let d0 = j.find("\"depth_intrinsics\"")?;
+    let (r, t) = (arr("rotation_col_major")?, arr("translation_m")?);
+    if r.len() != 9 || t.len() != 3 {
+        return None;
+    }
+    Some(Camera {
+        fx: num("fx", d0)?,
+        fy: num("fy", d0)?,
+        cx: num("ppx", d0)?,
+        cy: num("ppy", d0)?,
+        width: num("width", d0)? as u32,
+        height: num("height", d0)? as u32,
+        local: crate::ir_local(&r.try_into().ok()?, &t.try_into().ok()?),
+        oriented: false,
+    })
 }
 
 impl FrameSource for TumSource {
@@ -223,7 +282,7 @@ impl FrameSource for TumSource {
     }
     fn describe(&self) -> String {
         let r = if self.rate > 0.0 { format!("{:.6}배", self.rate) } else { "최대".into() };
-        format!("TUM {} ({} 장, 속도 {r})", self.dir, self.rgb.len())
+        format!("TUM {} ({} 장, 속도 {r}{})", self.dir, self.rgb.len(), if self.ir_cam.is_some() { ", 위치 추적 = 왼쪽 적외선 + 정렬 전 깊이" } else { "" })
     }
     fn last_read_ms(&self) -> f64 {
         self.read_ms
@@ -292,6 +351,7 @@ impl FrameSource for TumSource {
                 depth_raw,
                 depth_per_m: self.depth_per_m,
                 cam: Camera { fx: k[0], fy: k[1], cx: k[2], cy: k[3], width: w, height: h, local: optical_rotation(), oriented: false },
+                track: self.track(t)?,
             };
             self.read_ms = c0.elapsed().as_secs_f64() * 1e3;
             return Ok(Some(f));

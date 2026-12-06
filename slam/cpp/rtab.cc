@@ -215,17 +215,23 @@ double rs_thread_cpu_ms() {
     return ts.tv_sec * 1e3 + ts.tv_nsec * 1e-6;
 }
 
-// 지금 장면: 컬러(3 채널, is_rgb 이면 RGB 아니면 BGR) · 깊이(mm u16, 컬러 격자) w×h, 장면 번호 id(1 부터)
-void rs_frame(void* h, const uint8_t* color, int is_rgb, const uint16_t* depth_mm, int w, int hh, double fx, double fy, double cx, double cy, double t, int id) {
+// 지금 장면: 영상(is_rgb 1 = RGB, 0 = BGR, 2 = 회색 1 채널) · 깊이(mm u16, 영상 격자) w×h, 장면 번호 id(1 부터).
+// local = 몸체 → 이 카메라 광학 축(3×4, NULL 이면 opticalRotation): 적외선이면 컬러 몸체에서 본 적외선 카메라라 나오는 위치는 컬러 카메라 위치
+void rs_frame(void* h, const uint8_t* color, int is_rgb, const uint16_t* depth_mm, int w, int hh, double fx, double fy, double cx, double cy, const double* local, double t, int id) {
     Shim* s = static_cast<Shim*>(h);
     GUARD("rs_frame", , {
         // 장면마다 새 버퍼: 기준 장면 서명 · 깊이 다리 기준이 지난 장면의 사진 · 깊이를 그대로 가리킴(덮어쓰면 다시 잡기가 지금 장면끼리 맞춰짐)
-        cv::Mat c(hh, w, CV_8UC3, const_cast<uint8_t*>(color)), b;
-        if (is_rgb) cv::cvtColor(c, b, cv::COLOR_RGB2BGR);
-        else b = c.clone();
+        cv::Mat b;
+        if (is_rgb == 2) {
+            b = cv::Mat(hh, w, CV_8UC1, const_cast<uint8_t*>(color)).clone();
+        } else {
+            cv::Mat c(hh, w, CV_8UC3, const_cast<uint8_t*>(color));
+            if (is_rgb) cv::cvtColor(c, b, cv::COLOR_RGB2BGR);
+            else b = c.clone();
+        }
         s->bgr = b;
         s->depth = cv::Mat(hh, w, CV_16UC1, const_cast<uint16_t*>(depth_mm)).clone();
-        s->model = CameraModel(fx, fy, cx, cy, CameraModel::opticalRotation(), 0, s->bgr.size());
+        s->model = CameraModel(fx, fy, cx, cy, local ? tf(local) : CameraModel::opticalRotation(), 0, s->bgr.size());
         s->data = SensorData(s->bgr, s->depth, s->model, id, t);
         s->frame_id = id;
         s->frame_t = t;

@@ -38,7 +38,7 @@ unsafe extern "C" {
     fn rs_failed(h: *mut c_void) -> c_int;
     fn rs_reset(h: *mut c_void);
     fn rs_thread_cpu_ms() -> f64;
-    fn rs_frame(h: *mut c_void, color: *const u8, is_rgb: c_int, depth_mm: *const u16, w: c_int, hh: c_int, fx: f64, fy: f64, cx: f64, cy: f64, t: f64, id: c_int);
+    fn rs_frame(h: *mut c_void, color: *const u8, is_rgb: c_int, depth_mm: *const u16, w: c_int, hh: c_int, fx: f64, fy: f64, cx: f64, cy: f64, local: *const f64, t: f64, id: c_int);
     fn rs_odom(h: *mut c_void, o: *mut OdomRes);
     fn rs_odom_accept(h: *mut c_void);
     fn rs_odom_reset(h: *mut c_void, t: *const f64);
@@ -861,9 +861,18 @@ impl Logic {
         self.upd.clear();
         let t = f.t;
         let mut out = Out::default();
-        unsafe {
-            rs_frame(h, f.color.as_ptr(), f.color_is_rgb as c_int, f.depth_mm.as_ptr(), f.cam.width as c_int, f.cam.height as c_int, f.cam.fx, f.cam.fy, f.cam.cx, f.cam.cy, t, (self.n + 1) as c_int)
-        };
+        // 위치 추적 영상(왼쪽 적외선 + 정렬 전 깊이)이 있으면 그것으로, 아니면 컬러 + 정렬 깊이
+        match &f.track {
+            Some(tr) => {
+                let m = tr.cam.local.to_homogeneous();
+                let local: [f64; 12] = std::array::from_fn(|i| m[(i / 4, i % 4)]);
+                let c = &tr.cam;
+                unsafe { rs_frame(h, tr.gray.as_ptr(), 2, tr.depth_mm.as_ptr(), c.width as c_int, c.height as c_int, c.fx, c.fy, c.cx, c.cy, local.as_ptr(), t, (self.n + 1) as c_int) };
+            }
+            None => unsafe {
+                rs_frame(h, f.color.as_ptr(), f.color_is_rgb as c_int, f.depth_mm.as_ptr(), f.cam.width as c_int, f.cam.height as c_int, f.cam.fx, f.cam.fy, f.cam.cx, f.cam.cy, std::ptr::null(), t, (self.n + 1) as c_int)
+            },
+        }
         let c1 = Instant::now();
         let (mut pose, mut info) = self.odom();
         unsafe { rs_odom_accept(h) };

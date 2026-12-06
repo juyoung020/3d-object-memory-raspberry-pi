@@ -1,5 +1,6 @@
 //! D435 입력(`rsdriver` 기능): librealsense2 없이 V4L2·UVC 로 직접(rsdriver 크레이트). 장면 모양은 원본 C++ realsense_source 와 같다
 //! (컬러 RGB8, 컬러 격자에 정렬한 깊이, 보정값 = 컬러 카메라).
+//! 위치 추적 영상: 왼쪽 적외선 + 정렬 전 깊이(같은 노출)를 함께 받아 `Frame::track` 에 담는다. 적외선 노드를 못 열면 컬러로만
 //! 시각: rsdriver 는 컬러 장치 시각에 첫 장면에서 한 번 정한 시스템 시계 차이를 더한다(librealsense 의 global time 처럼
 //! 장치·시스템 시계 차이를 계속 따라가지 않음). 장면끼리의 간격은 장치 시각 그대로다.
 use super::{optical_rotation, split_depth, FrameSource};
@@ -15,16 +16,32 @@ pub struct RsDriverSource {
     desc: String,
     /// --record <폴더>: 받은 장면을 rsd_rec 꼴로 함께 녹화
     rec: Option<rsdriver::record::Recorder>,
+    /// 위치 추적 카메라(왼쪽 적외선, 몸체 = 컬러 몸체). None = 적외선 없이 컬러로 위치 추적
+    ir_cam: Option<Camera>,
 }
 
 impl RsDriverSource {
     pub fn new(w: u32, h: u32, color: (u32, u32), fps: u32, serial: &str, exposure_ms: f64, gain: i32, ae_cap_ms: f64, profile: &str, record: &str) -> Result<RsDriverSource, String> {
         let profile = rsdriver::camera::Profile::parse(profile)?;
-        let cam = RsCamera::open(Config { width: w, height: h, color_width: color.0, color_height: color.1, fps, serial: serial.to_string(), exposure_ms, gain, ae_cap_ms, profile, ..Default::default() })?;
-        let desc = cam.describe();
+        let cfg = Config { width: w, height: h, color_width: color.0, color_height: color.1, fps, serial: serial.to_string(), exposure_ms, gain, ae_cap_ms, profile, ir: true, ..Default::default() };
+        let cam = match RsCamera::open(cfg.clone()) {
+            Ok(c) => c,
+            Err(e) => {
+                common::info!("D435 적외선을 함께 열지 못함({e}) → 컬러로 위치 추적");
+                RsCamera::open(Config { ir: false, ..cfg })?
+            }
+        };
+        let ir_cam = cam.cfg.ir.then(|| {
+            let (d, e) = (&cam.calib.depth, &cam.calib.depth_to_color);
+            let r: [f64; 9] = std::array::from_fn(|i| e.rotation[i] as f64);
+            let t: [f64; 3] = std::array::from_fn(|i| e.translation[i] as f64);
+            Camera { fx: d.fx as f64, fy: d.fy as f64, cx: d.ppx as f64, cy: d.ppy as f64, width: d.width as u32, height: d.height as u32, local: crate::ir_local(&r, &t), oriented: false }
+        });
+        let desc = format!("{}{}", cam.describe(), if ir_cam.is_some() { ", 위치 추적 = 왼쪽 적외선 + 정렬 전 깊이" } else { "" });
         crate::bufpool::enable();
         let rec = if record.is_empty() { None } else { Some(rsdriver::record::Recorder::new(record, &cam, 60)?) };
-        Ok(RsDriverSource { cam, out: Output { want_gray: true, ..Default::default() }, id: 0, read_ms: 0.0, desc, rec })
+        let want_raw = ir_cam.is_some();
+        Ok(RsDriverSource { cam, out: Output { want_gray: true, want_raw, ..Default::default() }, id: 0, read_ms: 0.0, desc, rec, ir_cam })
     }
 }
 
@@ -57,9 +74,15 @@ impl RsDriverSource {
         let depth_raw = std::mem::take(&mut self.out.aligned);
         let k = &self.cam.calib.color;
         let dpm = self.cam.depth_per_m();
+        // 위치 추적 영상: 왼쪽 적외선 · 정렬 전 깊이(카메라 버퍼는 다음 장면에 다시 씀)
+        let has_ir = self.ir_cam.is_some() && !self.out.ir_left.is_empty() && !self.out.depth_raw.is_empty();
         if let Some(r) = &mut self.rec {
-            r.push(info.t_ms * 1e-3, &color, &depth_raw);
+            r.push(info.t_ms * 1e-3, &color, &depth_raw, has_ir.then(|| (&self.out.ir_left[..], &self.out.depth_raw[..])));
         }
+        let track = match &self.ir_cam {
+            Some(c) if has_ir => Some(crate::Track { gray: self.out.ir_left.clone(), depth_mm: super::depth_to_mm(&self.out.depth_raw, dpm), cam: c.clone() }),
+            _ => None,
+        };
         let gray = std::mem::take(&mut self.out.gray); // YUYV→RGB 와 같은 훑기에서 채운 회색조(to_gray(&color, true) 와 같은 값)
         let (depth_mm, depth_raw) = split_depth(depth_raw, dpm); // 1000/m 이면 복사 없이 한 버퍼
         self.id += 1;
@@ -74,6 +97,7 @@ impl RsDriverSource {
             depth_raw,
             depth_per_m: dpm,
             cam: Camera { fx: k.fx as f64, fy: k.fy as f64, cx: k.ppx as f64, cy: k.ppy as f64, width: cw, height: ch, local: optical_rotation(), oriented: false },
+            track,
         }))
     }
 }

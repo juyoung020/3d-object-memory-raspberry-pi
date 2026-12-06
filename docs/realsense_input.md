@@ -17,6 +17,7 @@
 |---|---|---|
 | 컬러 | RGB8 640×480 @15 | memmap·RTAB-Map 입력 크기. 위치 추적이 놓친 구간에서도 따라가는 속도(녹화 쓰기도 밀리지 않음) |
 | 깊이 | Z16 640×480 @15 (848×480 도 시험) | 컬러와 같은 크기면 정렬이 가장 가볍다(PC 0.6 ms). 848×480 은 Min-Z 가 비슷하고 가로 시야가 넓지만 정렬이 1.6 배. 두 해상도의 시야각은 `rsd_info --size 848x480` 의 보정값으로 비교해 정한다 |
+| 적외선 | 왼쪽 Y8 640×480 @15(깊이와 같은 노출) | 위치 추적 영상(글로벌 셔터, 깊이가 이 격자에서 계산됨). 정렬 전 깊이와 함께 원본 RTAB-Map 에 넘기고, 나온 위치는 depth_to_color 로 컬러 카메라 위치가 된다(`slam/src/io/rsdriver.rs`) |
 | 레이저(이미터) | 켬 | 무늬 없는 벽·책상 면에도 깊이가 나온다. 점무늬가 컬러에 찍히는지는 녹화 `rgb/` 로 확인(찍히면 RTAB-Map 특징점이 점무늬에 붙음) |
 | 프리셋 | 기본(Default) | 채움과 정확도 균형. 경계 잡음이 크면 `--preset high_accuracy`(구멍이 늘고 틀린 깊이가 준다)와 비교 |
 | 자동 노출 | 깊이·컬러 켬, 컬러 노출 우선(auto exposure priority) 끔 | 어두운 곳에서도 30 장/초 유지(노출 우선이 켜져 있으면 프레임 수가 떨어짐) |
@@ -25,7 +26,7 @@
 
 D435 입력(rsdriver)과 녹화 도구 `rsd_rec` 이 위 값을 건다(`rsd_rec` 은 `--size`, `--fps`, `--exposure`, `--ae-cap`, `--gain`, `--emitter`, `--skip` 으로 바꿈).
 
-실시간 프로그램은 `--slam "--realsense … --record <폴더>"`(보드: `SLAM_EXTRA="--record ~/rec/<이름>" bash scripts/board_run.sh`)로 뷰어를 보면서 같은 카메라 장면을 `rsd_rec` 과 같은 폴더 꼴(rgb/ · depth/ · rgb.txt · depth.txt · depth_rs.txt · calib.json)로 녹화한다. 쓰기 스레드 하나가 장면 차례로 빠른 PNG 로 쓰고, 쓰기 줄(60 장)이 차면 그 장면만 녹화에서 빠진다(보드 111 초 1,513 장, 빠진 장면 0). 녹화는 `--rsdrec <폴더>` 로 다시 돌린다.
+실시간 프로그램은 `--slam "--realsense … --record <폴더>"`(보드: `SLAM_EXTRA="--record ~/rec/<이름>" bash scripts/board_run.sh`)로 뷰어를 보면서 같은 카메라 장면을 `rsd_rec` 과 같은 폴더 꼴(rgb/ · depth/ · rgb.txt · depth.txt · depth_rs.txt · calib.json)로 녹화한다. 적외선을 받으면 왼쪽 적외선 `mav0/cam0/data/<ns>.png` · 정렬 전 깊이 `depth_raw/` · `ir_times.txt` · `depth_raw.txt` 도 쓰고, 재생(`--rsdrec`)은 이것이 있으면 실시간과 같이 적외선으로 위치를 잡는다. 쓰기 스레드 하나가 장면 차례로 빠른 PNG 로 쓰고, 쓰기 줄(60 장)이 차면 그 장면만 녹화에서 빠진다(보드 111 초 1,513 장, 빠진 장면 0). 녹화는 `--rsdrec <폴더>` 로 다시 돌린다.
 
 ## 컬러 제어(rsdriver `--camera-profile`)
 

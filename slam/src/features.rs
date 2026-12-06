@@ -938,6 +938,7 @@ mod tests {
             depth_raw: Default::default(),
             depth_per_m: 1000.0,
             cam: Camera { fx: 500.0, fy: 500.0, cx: 159.5, cy: 119.5, width: w, height: h, local: crate::io::optical_rotation(), oriented: false },
+            track: None,
         }
     }
 
