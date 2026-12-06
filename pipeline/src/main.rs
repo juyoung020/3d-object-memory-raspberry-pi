@@ -1191,6 +1191,7 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
     let mut view = ViewWorker::new(a.out.clone(), a.live > 0.0, io.waker()); // 방 · 엣지 · view.json(방 번호를 실행 내내 잇는다)
     let mut traj: Vec<(f64, [f64; 3])> = vec![];
     let mut hist_h: Vec<f64> = vec![];
+    let mut people: (f64, Vec<bool>) = (f64::NEG_INFINITY, vec![]); // 마지막으로 분할을 돌린 장면 시각과 사람 화소(점 지도에서 뺌)
     let mut z0: Option<f64> = None;
     let mut alt: std::collections::VecDeque<(f64, f64)> = Default::default(); // 바닥 높이계: (시각, 지도 위 카메라 높이 − 잰 카메라 높이)
     let (mut alt_off, mut alt_t) = (0.0f64, f64::NAN); // 지금 쓰는 높이 고침과 그 시각(ALT_RATE 로 천천히 따라감)
@@ -1369,6 +1370,7 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
             if held && no_map {
                 return; // 위치만 장면은 맡아 두지도 않음
             }
+            let person = people_px(&mut people, t, &dets, w, h);
             if held {
                 // 맡아 둘 장면: 믿는 지도와 이어지지 않은 새 지도의 위치라 지금 지도에는 넣지 않고 보관만 한다.
                 // 기준 노드가 믿는 노드로 바뀌면(루프 클로저로 이어짐) 다시 쌓기가 고친 위치로 넣는다
@@ -1376,7 +1378,7 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
                 if leveled && kfs.holds(anchor) {
                     let keep = kfs.push_lazy(t, anchor, raw.0, raw.1, cam_height(&hist_h), w, h, dets, true);
                     match (pw.as_mut(), keep) {
-                        (Some(pw), Some(kf)) => pw.hold(std::mem::take(&mut *depth), std::mem::take(&mut *rgb), w, h, kf), // 이 장면은 여기서 끝: 복사 없이 넘김(압축은 점 작업 스레드)
+                        (Some(pw), Some(kf)) => pw.hold(drop_people(std::mem::take(&mut *depth), person), std::mem::take(&mut *rgb), w, h, kf), // 이 장면은 여기서 끝: 복사 없이 넘김(압축은 점 작업 스레드)
                         (None, Some(kf)) => { kf.fill(&rgb, &depth); let _ = kf.pts.set(None); }
                         _ => {}
                     }
@@ -1628,7 +1630,7 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
             if let (Some(p), true) = (pw.as_mut(), map_ok) {
                 // 깊이·사진은 이 뒤 본 스레드가 쓰지 않으므로 복사 없이 넘김
                 let rgb_pts = std::mem::take(&mut *rgb);
-                p.frame(r, pwc, std::mem::take(&mut *depth), rgb_pts, w, h, keep, behind);
+                p.frame(r, pwc, drop_people(std::mem::take(&mut *depth), person), rgb_pts, w, h, keep, behind);
             } else if let (Some(p), true) = (pw.as_mut(), looking_up && leveled && !no_map) {
                 // 위를 보는 장면: 지도에는 안 넣고 천장 높이 찾기에만(천장 면은 위를 볼 때 가장 잘 보임 → 정한 높이 위 점은 모든 장면에서 잘림)
                 let rgb_pts = std::mem::take(&mut *rgb);
@@ -2199,12 +2201,14 @@ struct PtsGrid {
     gh: usize,
     d: Vec<f32>,
     rgb: Vec<u8>,
+    /// 거르기 전 잰 깊이(같은 격자): 점 지도 빈 곳 지우기. 보관 장면에서 푼 격자는 비움
+    free: Vec<f32>,
 }
 
 impl PtsGrid {
     fn from_z(z: &kfstore::PtsZ) -> PtsGrid {
         let (d, rgb) = z.unpack();
-        PtsGrid { step: z.step, off: z.off, gw: z.gw, gh: z.gh, d, rgb }
+        PtsGrid { step: z.step, off: z.off, gw: z.gw, gh: z.gh, d, rgb, free: vec![] }
     }
     fn pack(&self) -> kfstore::PtsZ {
         kfstore::PtsZ::pack(self.step, self.off, self.gw, self.gh, &self.d, &self.rgb)
@@ -2226,12 +2230,13 @@ fn pts_grid(a: &Args, k: [f64; 4], depth: &Depth, rgb: &[u8], w: usize, h: usize
     let (gw, gh) = ((w - off[0]).div_ceil(step), (h - off[1]).div_ceil(step));
     let mut d = vec![0f32; gw * gh];
     let mut c = vec![0u8; gw * gh * 3];
+    let mut fr = vec![0f32; gw * gh];
     let ax: Vec<f64> = (0..w).map(|x| (x as f64 - cx) / fx).collect();
     let ay: Vec<f64> = (0..h).map(|y| (y as f64 - cy) / fy).collect();
     // 격자 줄 G 개씩 한 일감. 깊이는 쓰는 줄만 미터로: 스트림 u16 은 일감마다 필요한 줄을 한 번 바꿔 담고(창이 겹치는 간격 < 5 면 줄 묶음 통째,
     // 아니면 격자 줄마다 v−2 … v+2 다섯 줄), f32 면 그 자리 조각(복사 없음). 창 안에서 가운데 줄 = 2
     const G: usize = 8;
-    out::par(|| d.par_chunks_mut(gw * G).zip(c.par_chunks_mut(gw * 3 * G)).enumerate().for_each_init(|| (Vec::new(), Vec::new()), |(b1, b2), (ci, (dc, cc))| {
+    out::par(|| d.par_chunks_mut(gw * G).zip(c.par_chunks_mut(gw * 3 * G)).zip(fr.par_chunks_mut(gw * G)).enumerate().for_each_init(|| (Vec::new(), Vec::new()), |(b1, b2), (ci, ((dc, cc), fc))| {
         // 가장자리 2 화소 안은 facing 이 늘 거짓 → 창(5×5)이 온전한 줄(2 ≤ v < h−2)만, 이웃 창을 범위 검사 없이 읽는 안쪽 판만 부름
         let (mut lo, mut hi) = (ci * G, ci * G + dc.len() / gw);
         while lo < hi && off[1] + lo * step < 2 {
@@ -2250,6 +2255,7 @@ fn pts_grid(a: &Args, k: [f64; 4], depth: &Depth, rgb: &[u8], w: usize, h: usize
             let v = off[1] + gy * step;
             let win: &[f32] = if span { &blk[(v - 2 - ylo) * w..(v + 3 - ylo) * w] } else { depth.rows(v - 2, 5, w, b2) };
             let (dr, cr) = (&mut dc[(gy - ci * G) * gw..][..gw], &mut cc[(gy - ci * G) * gw * 3..][..gw * 3]);
+            let fw = &mut fc[(gy - ci * G) * gw..][..gw];
             let ayw = &ay[v - 2..v + 3];
             for gx in 0..gw {
                 let u = off[0] + gx * step;
@@ -2257,6 +2263,7 @@ fn pts_grid(a: &Args, k: [f64; 4], depth: &Depth, rgb: &[u8], w: usize, h: usize
                 if !(z > 0.2 && z < MAX_DEPTH_M) {
                     continue;
                 }
+                fw[gx] = z as f32;
                 if u < 2 || u + 2 >= w {
                     continue;
                 }
@@ -2269,7 +2276,7 @@ fn pts_grid(a: &Args, k: [f64; 4], depth: &Depth, rgb: &[u8], w: usize, h: usize
             }
         }
     }));
-    PtsGrid { step, off, gw, gh, d, rgb: c }
+    PtsGrid { step, off, gw, gh, d, rgb: c, free: fr }
 }
 
 /// 5×5 이웃 중 가운데와 Kinect 잡음 폭(3 mm + 0.4 %·z²) 안인 깊이의 평균(가장자리 2 화소 안쪽만 불림: facing 이 보장)
@@ -2480,7 +2487,11 @@ fn chunk_points(k: [f64; 4], g: &PtsGrid, r: &M3, pwc: &V3, cm: &mut chunks::Chu
             }
         }
     }
-    cm.add(seq, r, pwc, &chunks::Frame { k, step: g.step, off: g.off, gw: g.gw, gh: g.gh, d: &d, rgb: &g.rgb });
+    let n0 = cm.n_carved;
+    cm.add(seq, r, pwc, &chunks::Frame { k, step: g.step, off: g.off, gw: g.gw, gh: g.gh, d: &d, rgb: &g.rgb, free: &g.free });
+    if cm.n_carved > n0 {
+        common::info!("점 지도: 빈 곳으로 보인 점 {} 개 지움(지금까지 {} 개, 지우기 합 {:.0} ms)", cm.n_carved - n0, cm.n_carved, cm.t_carve * 1e3);
+    }
 }
 
 /// 장면 버퍼를 쥔 채 쓰다가 버려질 때 카메라 입력에 돌려줌(Deref 로 안의 값을 그대로 씀)
@@ -2529,6 +2540,81 @@ fn give_back(rgb: Vec<u8>, depth: Depth) {
             slam::bufpool::give_depth_buf(d);
         }
     }
+}
+
+/// 사람 화소 둘레(화소): 분할 가장자리 밖 손 · 팔 테두리까지 지움
+const PERSON_PAD: usize = 8;
+/// 분할을 건너뛴 장면은 이 시간(초) 안에 돌린 장면의 사람 화소를 씀
+const PERSON_HOLD_S: f64 = 0.3;
+
+/// 이 장면의 사람(COCO person) 화소 + 둘레 PERSON_PAD: 분할을 돌린 장면이면 새로 만들어 last 에 두고, 아니면 PERSON_HOLD_S 안의 last. 없으면 None
+fn people_px<'a>(last: &'a mut (f64, Vec<bool>), t: f64, dets: &Option<Vec<seg::Det>>, w: usize, h: usize) -> Option<&'a [bool]> {
+    if let Some(ds) = dets {
+        let mut m = vec![false; w * h];
+        let mut any = false;
+        for d in ds.iter().filter(|d| seg::det_name(d.cls) == "person") {
+            let [x1, y1, x2, _] = d.box_.map(|v| v.max(0) as usize);
+            let bw = x2.saturating_sub(x1);
+            for (j, _) in d.mask.iter().enumerate().filter(|(_, b)| **b) {
+                let (x, y) = (x1 + j % bw, y1 + j / bw);
+                if x < w && y < h {
+                    m[y * w + x] = true;
+                    any = true;
+                }
+            }
+        }
+        *last = (t, if any { dilate(&m, w, h, PERSON_PAD) } else { vec![] });
+    }
+    (t - last.0 <= PERSON_HOLD_S && !last.1.is_empty()).then_some(&last.1[..])
+}
+
+/// 참 화소를 가로 · 세로로 r 만큼 넓힘(정사각형 둘레)
+fn dilate(m: &[bool], w: usize, h: usize, r: usize) -> Vec<bool> {
+    let mut a = vec![false; w * h];
+    for y in 0..h {
+        let row = &m[y * w..(y + 1) * w];
+        let mut last = None;
+        for x in 0..w {
+            if row[x] {
+                last = Some(x);
+            }
+            a[y * w + x] = last.is_some_and(|l| x - l <= r);
+        }
+        let mut next = None;
+        for x in (0..w).rev() {
+            if row[x] {
+                next = Some(x);
+            }
+            a[y * w + x] |= next.is_some_and(|n| n - x <= r);
+        }
+    }
+    let mut b = vec![false; w * h];
+    for x in 0..w {
+        let (mut last, mut next) = (None, None);
+        for y in 0..h {
+            if a[y * w + x] {
+                last = Some(y);
+            }
+            b[y * w + x] = last.is_some_and(|l| y - l <= r);
+        }
+        for y in (0..h).rev() {
+            if a[y * w + x] {
+                next = Some(y);
+            }
+            b[y * w + x] |= next.is_some_and(|n| n - y <= r);
+        }
+    }
+    b
+}
+
+/// 사람 화소의 깊이를 0 으로(점 지도 · 보관 장면 점 격자에 들지 않게)
+fn drop_people(mut depth: Depth, person: Option<&[bool]>) -> Depth {
+    let Some(m) = person else { return depth };
+    match &mut depth {
+        Depth::M(v) => v.iter_mut().zip(m).filter(|(_, p)| **p).for_each(|(d, _)| *d = 0.0),
+        Depth::Raw { d, .. } => std::sync::Arc::make_mut(d).iter_mut().zip(m).filter(|(_, p)| **p).for_each(|(d, _)| *d = 0),
+    }
+    depth
 }
 
 /// 점 줄의 상태: 점 지도와 그 시간 계측
@@ -2682,7 +2768,7 @@ impl PtsWorker {
                 common::info!("점 줄: 장면 {} 개, 점 고르기 {:.1} ms/장 + 지도 넣기 {:.1} ms/장, 청크 쓰기 합 {:.2} 초", s.nf, s.t_grid / n * 1e3, s.t_add / n * 1e3, s.t_write);
             }
             let cm = &s.chunks;
-            common::info!("점 지도: 청크 {} 개 · 점 {} · {:.1} MB(쌓는 청크 TSDF 가장 클 때 {:.1} MB), 앞 청크 점과 겹쳐 뺀 표면 점 {}, 자세 고침 {} 번 합 {:.1} ms, 녹인 장면 {} 개 장면당 {:.1} ms", cm.write_count(), cm.n_points(), cm.bytes() as f64 / 1048576.0, cm.tsdf_peak as f64 / 1048576.0, cm.n_dup(), cm.n_repose, cm.t_repose * 1e3, cm.n_add, cm.t_add * 1e3 / cm.n_add.max(1) as f64);
+            common::info!("점 지도: 청크 {} 개 · 점 {} · {:.1} MB(쌓는 청크 TSDF 가장 클 때 {:.1} MB), 앞 청크 점과 겹쳐 뺀 표면 점 {}, 자세 고침 {} 번 합 {:.1} ms, 녹인 장면 {} 개 장면당 {:.1} ms, 빈 곳으로 보여 지운 점 {} 개(지우기 합 {:.1} ms)", cm.write_count(), cm.n_points(), cm.bytes() as f64 / 1048576.0, cm.tsdf_peak as f64 / 1048576.0, cm.n_dup(), cm.n_repose, cm.t_repose * 1e3, cm.n_add, cm.t_add * 1e3 / cm.n_add.max(1) as f64, cm.n_carved, cm.t_carve * 1e3);
             (cm.n_points(), cm.bytes() as f64 / 1048576.0)
         });
         (n, mb, self.json())
@@ -3445,6 +3531,31 @@ mod erode_tests {
                 assert_eq!(super::erode(&m, w, h, r), eb.b);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod people_tests {
+    use super::*;
+
+    #[test]
+    fn person_pixels_and_border_dropped() {
+        // 30×20 영상, 사람 화소 = 열 10..13 · 줄 8..11: 둘레 PERSON_PAD(8) 화소까지 깊이가 0 이고 그 밖은 그대로.
+        // 분할을 건너뛴 다음 장면은 0.3 초 안이면 같은 화소, 넘으면 없음
+        seg::COCO_MODEL.store(true, std::sync::atomic::Ordering::Relaxed);
+        let (w, h) = (30, 20);
+        let det = seg::Det { cls: 0, score: 0.9, box_: [10, 8, 13, 11], mask: vec![true; 9] };
+        let mut last = (f64::NEG_INFINITY, vec![]);
+        assert!(people_px(&mut last, 1.0, &Some(vec![det]), w, h).is_some());
+        let m = people_px(&mut last, 1.2, &None, w, h).unwrap().to_vec();
+        for y in 0..h {
+            for x in 0..w {
+                assert_eq!(m[y * w + x], (2..=20).contains(&x) && (0..=18).contains(&y), "{x},{y}");
+            }
+        }
+        let Depth::M(v) = drop_people(Depth::M(vec![1.0; w * h]), Some(&m)) else { panic!() };
+        assert!(v.iter().zip(&m).all(|(&z, &p)| if p { z == 0.0 } else { z == 1.0 }));
+        assert!(people_px(&mut last, 1.5, &None, w, h).is_none());
     }
 }
 

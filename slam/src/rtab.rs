@@ -319,6 +319,12 @@ struct Logic {
     jl_n: i32,
     /// 놓친 지 이 시간(초) 안인 조각만(demo1205: 38 초 맡은 조각은 깊이로도 맞는 루프 3 개로 붙여도 조각 안이 틀어져 있어 18–62 % 가 이중 지도)
     jl_gap: f64,
+    /// 깊이로 확인할 수 없는 장면(ICP 복잡도 jv_cx 아래: 책상 면처럼 평평해 회전이 70–160° 로 튐)의 맡은 조각 붙이기: 맞은 점 jl_inl 넘는 루프가
+    /// 연이어 jv_n 개 jv_m m · jv_deg° 안의 같은 옮김이면 받음(jl_gap 안에 놓친 조각만. 보드 실시간: 시작 자리로 돌아와 맞은 점 80–155 루프 12 개가 0.22 m · 35.6° 로 같은 옮김)
+    jv_cx: f32,
+    jv_n: i32,
+    jv_m: f64,
+    jv_deg: f64,
     /// 깊이 다리 한 단계가 이 속도(m/s · °/s)를 넘게 옮기면 잘못 맞춘 것으로 보고 잇지 않음
     br_v: f64,
     br_w: f64,
@@ -396,6 +402,8 @@ struct Logic {
     hyps: VecDeque<JoinHyp>,
     /// 맡은 조각 붙이기 가설 중 깊이 확인이 느슨하게 맞은 것(jl_m · jl_deg 안)
     loose: VecDeque<JoinHyp>,
+    /// 맡은 조각 붙이기 가설 중 깊이로 확인할 수 없는 것(jv_cx)
+    flat: VecDeque<JoinHyp>,
     /// 깊이 다리 뒤 첫 노드 id → 다리 불확실성(m, °): 루프 문턱이 그만큼 더 받아 줌
     br_nodes: BTreeMap<i32, (f64, f64)>,
     /// 지도 노드 id → 깊이 점구름(연결부 번호): 루프를 깊이로 확인
@@ -445,6 +453,10 @@ impl Logic {
             jl_inl: 60.0,
             jl_n: 3,
             jl_gap: 10.0,
+            jv_cx: 0.2,
+            jv_n: 6,
+            jv_m: 0.05,
+            jv_deg: 2.0,
             br_v: 1.5,
             br_w: 180.0,
             gap_wait: 0.3,
@@ -501,6 +513,7 @@ impl Logic {
             held_nodes: BTreeMap::new(),
             hyps: VecDeque::new(),
             loose: VecDeque::new(),
+            flat: VecDeque::new(),
             br_nodes: BTreeMap::new(),
             node_scans: BTreeMap::new(),
             br_sig: (0.0, 0.0),
@@ -555,6 +568,7 @@ impl Logic {
         self.sent_nodes.clear();
         self.hyps.clear();
         self.loose.clear();
+        self.flat.clear();
         self.br_nodes.clear();
         self.node_scans.clear();
         self.br_sig_pending = false;
@@ -1159,7 +1173,22 @@ impl Logic {
                         n_loose += 1;
                     }
                 }
-                let loose_ok = n_loose >= self.jl_n;
+                let mut n_flat = 0;
+                if join && self.held_gap <= self.jl_gap && inl >= self.jl_inl && vcx < self.jv_cx {
+                    while self.flat.front().is_some_and(|x| t - x.t > self.join_win) {
+                        self.flat.pop_front();
+                    }
+                    let (x, w) = (c1m * c0.inv(), c0 * pose);
+                    self.flat.push_back(JoinHyp { t, same, x, inl });
+                    for it in self.flat.iter().rev() {
+                        let dx = (it.x * w).inv() * (x * w);
+                        if dx.norm() > self.jv_m || dx.rot_deg() > self.jv_deg {
+                            break;
+                        }
+                        n_flat += 1;
+                    }
+                }
+                let loose_ok = n_loose >= self.jl_n || n_flat >= self.jv_n;
                 let consensus = n_hi >= self.join_n || (n_agree >= self.join_n_lo && (same || self.held_gap <= self.gap_agree));
                 let ok = loose_ok || (!need_geo || geo)
                     && if same {
@@ -1172,6 +1201,7 @@ impl Logic {
                 if consensus {
                     self.hyps.clear();
                     self.loose.clear();
+                    self.flat.clear();
                 }
                 let mut ts = 0.0;
                 let to_t = if unsafe { rs_stamp(h, to, &mut ts) } != 0 { ts - self.t_first } else { 0.0 };
@@ -1196,7 +1226,7 @@ impl Logic {
                         0.0
                     },
                     if nb > 0 { format!(", 깊이 다리 {nb} 번(+{em:.2} m · {ed:.0}°)") } else { String::new() },
-                    if hyp { format!(", 같은 옮김 연이어 {n_agree} 개 · 느슨히 맞은 {n_loose} 개{}", if consensus { "(여럿이 같은 옮김 → 받음)" } else { "" }) } else { String::new() },
+                    if hyp { format!(", 같은 옮김 연이어 {n_agree} 개 · 느슨히 맞은 {n_loose} 개 · 깊이 확인 못 할 장면 {n_flat} 개{}", if consensus { "(여럿이 같은 옮김 → 받음)" } else { "" }) } else { String::new() },
                     if vm >= 0.0 { format!(", 깊이 확인 {vm:.2} m · {vd:.1}° · 맞은 비율 {vinl:.2} · 복잡도 {vcx:.3}{}{}", if geo { "" } else { "(어긋남)" }, if why.is_empty() { String::new() } else { format!("({why})") }) } else { format!(", 깊이 확인 못 함({why})") },
                     if ok { "받음" } else { "되돌림" }
                 );
@@ -1215,6 +1245,7 @@ impl Logic {
                 self.anchored = true;
                 self.hyps.clear();
                 self.loose.clear();
+                self.flat.clear();
                 eprintln!("slam: 장면 {} 이전 지도와 다시 이어짐", self.n);
             }
             if self.anchored && lp.contains_key(&last) {
@@ -1260,6 +1291,7 @@ impl Logic {
         if new_map {
             self.hyps.clear();
             self.loose.clear();
+            self.flat.clear();
         }
         let lost = pose.is_null() || info.lost || new_map || !self.anchored;
         self.n_lost += (pose.is_null() || info.lost) as i64; // 위치 추적이 위치를 못 낸 장면만(맡아 둔 지도에서 위치가 나온 장면은 놓침 아님)

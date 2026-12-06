@@ -2,8 +2,8 @@
 //! 그 표면(TSDF 0 을 지나는 곳)을 점으로 낸다(청크 TSDF = voxblox · Voxgraph 의 부분 지도, KinectFusion 의 투영 TSDF).
 //! 점 = i16 × 3(기준 자세 좌표, mm) + 색 u8 × 3. TSDF 는 쌓는 동안만 들고, 청크를 닫으면 표면 점만 남긴다.
 //! 루프 클로저 · 수평 맞춤은 점을 다시 쌓지 않고 청크 기준 자세만 고친다(청크에 든 첫 보관 장면의 고친 위치 × 그 장면에서 본 청크 자세) → 뷰어는 바뀐 자세만 받는다.
-//! 누적: 점은 버리지 않고(새 지도 · 다시 이어짐 · 다시 쌓기 모두), 청크 표면 점은 이미 점이 있는 곳(닫은 다른 청크의 점 둘레 세계 칸, 고친 자세 기준)이면 빼고
-//! 빈 곳만 채운다(같은 곳을 다시 돌아도 점이 늘지 않음).
+//! 누적: 점은 새 지도 · 다시 이어짐 · 다시 쌓기 모두 그대로 두고, 청크 표면 점은 이미 점이 있는 곳(닫은 다른 청크의 점 둘레 세계 칸, 고친 자세 기준)이면 빼고
+//! 빈 곳만 채운다(같은 곳을 다시 돌아도 점이 늘지 않음). 닫은 청크 점이 뒤 장면들에서 빈 곳으로 보이면(그 너머가 잰 깊이로 보임) 지운다(손 · 옮긴 물건, CARVE_*).
 //! 파일: chunks/<판>/c<id>.bin = u32 n + n × i16 xyz(mm, little-endian) + n × u8 rgb. 목록은 view.json scene_points.submap
 use crate::geom::*;
 use std::collections::{HashMap, HashSet};
@@ -18,6 +18,16 @@ pub const CHUNK_KF: u32 = 30;
 /// 조금 어긋난 뒤 청크의 면이 앞 청크 자리에 막혀, 뷰어에서 그 자리(뒤에 다시 본 벽 · 책상)가 비어 보였다
 pub const DUP_RATIO: f64 = 1.5;
 pub const DUP_MIN: u16 = 6;
+/// 빈 곳으로 보인 점 지우기(손 · 옮긴 물건이 남긴 점): 닫은 청크 점이 지금 장면에서 거르기 전 잰 깊이(그 칸이 잰 깊이일 때 둘레 3×3 칸 중 가장 가까운 것)보다
+/// CARVE_M + CARVE_Z × 깊이 넘게 카메라 쪽에 떠 있으면 한 번 셈, CARVE_N 번 세면 지움. 면 위(CARVE_HIT 안)로 다시 보이면 셈을 0 으로.
+/// 장면 CARVE_EVERY 장마다 한 번, 카메라에서 CARVE_FAR 안의 점만
+const CARVE_M: f64 = 0.05;
+const CARVE_Z: f64 = 0.03;
+const CARVE_HIT: f64 = 0.03;
+const CARVE_N: u8 = 3;
+const CARVE_EVERY: usize = 3;
+const CARVE_NEAR: f64 = 0.2;
+const CARVE_FAR: f64 = 3.5;
 /// i16 mm 로 담을 수 있는 거리(기준 자세에서)
 const LIM_MM: f64 = 32000.0;
 /// TSDF 블록 한 변 칸 수(블록 = BS³ 칸을 한 덩어리로 잡음: voxblox voxels_per_side · Open3D block_resolution). 2 cm 칸이면 16 cm
@@ -48,6 +58,8 @@ pub struct Frame<'a> {
     pub gh: usize,
     pub d: &'a [f32],
     pub rgb: &'a [u8],
+    /// 거르기 전 잰 깊이(같은 격자, 0 = 못 잼): 빈 곳 지우기(CARVE_*)가 씀. 비었으면 d
+    pub free: &'a [f32],
 }
 
 /// 청크 하나의 TSDF: 표면 둘레 블록만 잡는 해시(voxblox Layer · Open3D VoxelBlockGrid)
@@ -287,6 +299,10 @@ struct Chunk {
     /// all 가운데 앞 청크 점과 겹친 점을 뺀 것(파일로 쓰는 점)
     pts: Vec<[i16; 3]>,
     col: Vec<[u8; 3]>,
+    /// all 점마다 빈 곳으로 보인 수(CARVE_*)
+    miss: Vec<u8>,
+    /// all 점을 감싸는 구(청크 기준 자세 좌표 중심 m, 반지름 m)
+    ball: (V3, f64),
     ver: u32,
     written: u32,
     pose_ver: u32,
@@ -316,11 +332,14 @@ pub struct ChunkMap {
     /// 녹인 장면 수 · 녹이기(청크 닫기 포함)에 걸린 시간(초)
     pub n_add: usize,
     pub t_add: f64,
+    /// 빈 곳으로 보여 지운 점 수 · 걸린 시간(초)
+    pub n_carved: usize,
+    pub t_carve: f64,
 }
 
 impl ChunkMap {
     pub fn new(vox: f64, min_obs: u8) -> ChunkMap {
-        ChunkMap { vox, min_obs, run: new_run(), chunks: vec![], next_id: 0, added: HashSet::new(), occ: HashMap::new(), n_repose: 0, t_repose: 0.0, tsdf_peak: 0, n_add: 0, t_add: 0.0 }
+        ChunkMap { vox, min_obs, run: new_run(), chunks: vec![], next_id: 0, added: HashSet::new(), occ: HashMap::new(), n_repose: 0, t_repose: 0.0, tsdf_peak: 0, n_add: 0, t_add: 0.0, n_carved: 0, t_carve: 0.0 }
     }
 
     pub fn has(&self, seq: u64) -> bool {
@@ -334,13 +353,16 @@ impl ChunkMap {
                 return;
             }
         }
+        if self.n_add % CARVE_EVERY == 0 {
+            self.carve(r, pwc, f);
+        }
         let c0 = std::time::Instant::now();
         let open = self.chunks.last().is_some_and(|c| {
             c.tsdf.is_some() && c.nkf < CHUNK_KF && norm(&sub(pwc, &c.p)) < CHUNK_M && rot_angle(r, &c.r) < CHUNK_DEG.to_radians()
         });
         if !open {
             self.close_last();
-            self.chunks.push(Chunk { id: self.next_id, seq, rel: (I3, [0.0; 3]), r: *r, p: *pwc, nkf: 0, tsdf: Some(Tsdf::default()), all: vec![], all_col: vec![], pts: vec![], col: vec![], ver: 0, written: 0, pose_ver: 0 });
+            self.chunks.push(Chunk { id: self.next_id, seq, rel: (I3, [0.0; 3]), r: *r, p: *pwc, nkf: 0, tsdf: Some(Tsdf::default()), all: vec![], all_col: vec![], pts: vec![], col: vec![], miss: vec![], ball: ([0.0; 3], 0.0), ver: 0, written: 0, pose_ver: 0 });
             self.next_id += 1;
         }
         let c = self.chunks.last_mut().unwrap();
@@ -395,6 +417,82 @@ impl ChunkMap {
         n
     }
 
+    /// 닫은 청크 점 가운데 이 장면에서 빈 곳으로 보인 점을 세고 CARVE_N 번 넘은 점을 지움(CARVE_*): 지운 수
+    fn carve(&mut self, r: &M3, pwc: &V3, f: &Frame) -> usize {
+        let c0 = std::time::Instant::now();
+        let [fx, fy, cx, cy] = f.k;
+        let rt = transpose(r);
+        let (step, gw, gh) = (f.step as f64, f.gw as i64, f.gh as i64);
+        let fd = if f.free.is_empty() { f.d } else { f.free };
+        let depth = |gx: i64, gy: i64| -> f64 {
+            if gx < 0 || gy < 0 || gx >= gw || gy >= gh || fd[(gy * gw + gx) as usize] <= 0.0 {
+                return 0.0;
+            }
+            let mut m = f64::MAX;
+            for y in (gy - 1).max(0)..=(gy + 1).min(gh - 1) {
+                for x in (gx - 1).max(0)..=(gx + 1).min(gw - 1) {
+                    let z = fd[(y * gw + x) as usize] as f64;
+                    if z > 0.0 {
+                        m = m.min(z);
+                    }
+                }
+            }
+            m
+        };
+        let mut n = 0;
+        for c in &mut self.chunks {
+            if c.tsdf.is_some() || c.all.is_empty() {
+                continue;
+            }
+            // 청크 → 카메라: pc = (rᵀ Rc) q + rᵀ (pc0 − p)
+            let (a, b) = (mm(&rt, &c.r), mv(&rt, &sub(&c.p, pwc)));
+            let m = add(&mv(&a, &c.ball.0), &b);
+            if m[2] + c.ball.1 < CARVE_NEAR || m[2] - c.ball.1 > CARVE_FAR || norm(&m) - c.ball.1 > CARVE_FAR {
+                continue;
+            }
+            if c.miss.len() != c.all.len() {
+                c.miss = vec![0; c.all.len()];
+            }
+            let mut gone = 0;
+            for (q, k) in c.all.iter().zip(c.miss.iter_mut()) {
+                let pc = add(&mv(&a, &[q[0] as f64 * 1e-3, q[1] as f64 * 1e-3, q[2] as f64 * 1e-3]), &b);
+                let z = pc[2];
+                if !(CARVE_NEAR..CARVE_FAR).contains(&z) {
+                    continue;
+                }
+                let gx = ((fx * pc[0] / z + cx - f.off[0] as f64) / step).round() as i64;
+                let gy = ((fy * pc[1] / z + cy - f.off[1] as f64) / step).round() as i64;
+                let dm = depth(gx, gy);
+                if dm <= 0.0 {
+                    continue;
+                }
+                if z < dm - (CARVE_M + CARVE_Z * dm) {
+                    *k = k.saturating_add(1);
+                    gone += (*k == CARVE_N) as usize;
+                } else if (z - dm).abs() < CARVE_HIT {
+                    *k = 0;
+                }
+            }
+            if gone > 0 {
+                let del: HashSet<[i16; 3]> = c.all.iter().zip(&c.miss).filter(|(_, k)| **k >= CARVE_N).map(|(q, _)| *q).collect();
+                let miss = std::mem::take(&mut c.miss);
+                let mut it = miss.iter();
+                c.all_col.retain(|_| *it.next().unwrap() < CARVE_N);
+                c.all.retain(|q| !del.contains(q));
+                c.miss = miss.into_iter().filter(|&k| k < CARVE_N).collect();
+                retain_pts(&mut c.pts, &mut c.col, |q| !del.contains(q));
+                c.ver += 1;
+                n += gone;
+            }
+        }
+        if n > 0 {
+            self.dedupe();
+        }
+        self.n_carved += n;
+        self.t_carve += c0.elapsed().as_secs_f64();
+        n
+    }
+
     /// 쌓는 청크의 TSDF 표면을 점으로 뽑아(all) 거름(pts)
     fn extract(c: &mut Chunk, occ: &HashMap<u64, u16>, vox: f64, min_obs: u8) {
         let Some(t) = &c.tsdf else { return };
@@ -408,6 +506,8 @@ impl ChunkMap {
             col.push(cc);
         }
         (c.all, c.all_col) = (all, col);
+        c.miss = vec![0; c.all.len()];
+        c.ball = ball(&c.all);
         Self::filter(c, occ, vox);
     }
 
@@ -559,6 +659,23 @@ fn occ_add(occ: &mut HashMap<u64, u16>, c: &Chunk, cell: f64) {
     }
 }
 
+/// 점(mm)을 감싸는 구: 중심(m, 축마다 가운데) · 반지름(m)
+fn ball(pts: &[[i16; 3]]) -> (V3, f64) {
+    if pts.is_empty() {
+        return ([0.0; 3], 0.0);
+    }
+    let (mut lo, mut hi) = ([i16::MAX; 3], [i16::MIN; 3]);
+    for q in pts {
+        for i in 0..3 {
+            lo[i] = lo[i].min(q[i]);
+            hi[i] = hi[i].max(q[i]);
+        }
+    }
+    let c: V3 = std::array::from_fn(|i| (lo[i] as f64 + hi[i] as f64) * 0.5e-3);
+    let h: V3 = std::array::from_fn(|i| (hi[i] as f64 - lo[i] as f64) * 0.5e-3);
+    (c, norm(&h))
+}
+
 /// keep 이 거짓인 점(과 색)을 지움: 지운 수
 fn retain_pts(pts: &mut Vec<[i16; 3]>, col: &mut Vec<[u8; 3]>, keep: impl Fn(&[i16; 3]) -> bool) -> usize {
     let k: Vec<bool> = pts.iter().map(&keep).collect();
@@ -610,7 +727,7 @@ mod tests {
         (d, vec![100; W * H * 3])
     }
     fn frame<'a>(g: &'a (Vec<f32>, Vec<u8>)) -> Frame<'a> {
-        Frame { k: K, step: 1, off: [0, 0], gw: W, gh: H, d: &g.0, rgb: &g.1 }
+        Frame { k: K, step: 1, off: [0, 0], gw: W, gh: H, d: &g.0, rgb: &g.1, free: &[] }
     }
     /// 청크 점(세계 좌표 m)
     fn world(m: &ChunkMap, i: usize) -> Vec<V3> {
@@ -655,6 +772,26 @@ mod tests {
         assert!(z.len() > 1000);
         assert!(sd(&z) < 0.8 * sd(&raw), "{} vs {}", sd(&z), sd(&raw));
         assert!((z.iter().sum::<f64>() / z.len() as f64 - 1.5).abs() < 0.003);
+    }
+
+    #[test]
+    fn hand_removed_after_seen_through() {
+        // 1.0 m 에 손(가운데 조각)이 든 청크를 닫은 뒤, 손 없이 뒤 1.5 m 면이 보이는 장면이 이어지면 손 점이 지워지고 면은 남음
+        let mut m = ChunkMap::new(0.02, 1);
+        let hand = grid(|u, v| if (60..100).contains(&u) && (40..80).contains(&v) { 1.0 } else { 1.5 });
+        let wall = grid(|_, _| 1.5);
+        for _ in 0..CHUNK_KF {
+            m.add(None, &I, &[0.0; 3], &frame(&hand));
+        }
+        m.add(None, &I, &[0.0; 3], &frame(&wall));
+        assert!(world(&m, 0).iter().any(|p| p[2] < 1.2));
+        for _ in 0..CARVE_N as usize * CARVE_EVERY {
+            m.add(None, &I, &[0.0; 3], &frame(&wall));
+        }
+        let w = world(&m, 0);
+        assert!(m.n_carved > 100, "{}", m.n_carved);
+        assert!(w.iter().all(|p| p[2] > 1.4), "{:?}", w.iter().find(|p| p[2] <= 1.4));
+        assert!(w.len() > 1000, "{}", w.len());
     }
 
     #[test]

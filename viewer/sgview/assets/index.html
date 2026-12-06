@@ -832,7 +832,7 @@ function subApply(run, reset, ids, vers, ns, poses, gone, dir) {
     if (!c) { const mesh = new THREE.Points(new THREE.BufferGeometry(), subMat()); mesh.matrixAutoUpdate = false; gSub.add(mesh); c = { mesh, ver:-1, have:-1, busy:false }; sub.map.set(id, c); }
     subPose(c, poses, 12 * i);
     c.ver = vers[i];
-    if (!DELTA && c.have !== c.ver && ns[i] > 0) subFetch(id, c);
+    if (!DELTA && c.have !== c.ver && (ns[i] > 0 || c.have >= 0)) subFetch(id, c);   // a chunk whose points were all erased (seen empty) still replaces what this page drew
   }
   gSub.visible = opt("c_scene"); invalidate();
 }

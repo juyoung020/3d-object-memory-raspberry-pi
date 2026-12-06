@@ -380,12 +380,13 @@ pub fn frame(c: &mut Client, now: &Now) -> Option<Vec<u8>> {
             c.oct_run = Some(o.run);
         }
     }
-    // 청크 점: 이 페이지가 아는(칸 8) 청크 중 그 판의 점을 아직 못 받은 것. 한 번도 못 받은 청크 먼저(새 청크부터), 받은 청크의 새 판은 그 뒤:
+    // 청크 점: 이 페이지가 아는(칸 8) 청크 중 그 판의 점을 아직 못 받은 것(점이 다 지워져 0 개가 된 청크도, 앞 판을 받은 페이지에는 빈 판을 보냄).
+    // 한 번도 못 받은 청크 먼저(새 청크부터), 받은 청크의 새 판은 그 뒤:
     // 쌓는 중인 마지막 청크는 장면마다 판이 바뀌어 새 청크부터만 고르면 늘 그 청크가 예산을 다 써 다른 청크가 밀렸다
     c.pts_pending = false;
     if let Some((_, p)) = &now.view {
         if let Some((_, dir, list)) = &p.sub {
-            let mut want: Vec<&SubChunk> = list.iter().filter(|s| s.n > 0 && c.sub.contains_key(&s.id) && c.sub_pts.get(&s.id) != Some(&s.ver)).collect();
+            let mut want: Vec<&SubChunk> = list.iter().filter(|s| (s.n > 0 || c.sub_pts.contains_key(&s.id)) && c.sub.contains_key(&s.id) && c.sub_pts.get(&s.id) != Some(&s.ver)).collect();
             want.sort_unstable_by_key(|s| (c.sub_pts.contains_key(&s.id), std::cmp::Reverse(s.id)));
             if !want.is_empty() {
                 let mut sent = 0usize;
@@ -490,5 +491,47 @@ mod tests {
             o += 5 + len;
         }
         assert!(tags.contains(&8) && !tags.contains(&2), "{tags:?}");
+    }
+
+    #[test]
+    fn emptied_chunk_sent_to_page_that_had_points() {
+        // 점 1 개 청크를 받은 페이지에, 점이 다 지워져(빈 곳으로 보임) 0 개가 된 새 판도 칸 9 로 감
+        let root = std::env::temp_dir().join(format!("sgview_empty_{}", std::process::id()));
+        std::fs::create_dir_all(root.join("chunks/9")).unwrap();
+        let file = root.join("chunks/9/c0.bin");
+        let e = |ver: u32, n: u32| serde_json::json!([0, ver, n, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0]);
+        let mk = |ver: u64, cv: u32, n: u32| {
+            let head = serde_json::json!({"stamp": 1.0, "objects": [], "graph": {"edges": []},
+                "scene_points": {"run": 1, "submap": {"run": 9, "dir": "chunks/9", "list": [e(cv, n)]}}});
+            Arc::new(View::live(ver, head, crate::live::TrajLog::new(), 0))
+        };
+        let pts9 = |f: &[u8]| {
+            let mut o = 4;
+            let mut got = vec![];
+            while o + 5 <= f.len() {
+                let len = u32::from_le_bytes(f[o + 1..o + 5].try_into().unwrap()) as usize;
+                if f[o] == 9 {
+                    let n = u32::from_le_bytes(f[o + 21..o + 25].try_into().unwrap());
+                    got.push(n);
+                }
+                o += 5 + len;
+            }
+            got
+        };
+        let cache = Mutex::new(None);
+        let mut c = Client::default();
+        let mut one = 1u32.to_le_bytes().to_vec();
+        one.extend_from_slice(&[0; 9]);
+        std::fs::write(&file, &one).unwrap();
+        let v1 = mk(1, 1, 1);
+        let p1 = parts(&cache, &v1).unwrap();
+        let f1 = frame(&mut c, &Now { view: Some((v1, p1)), map: None, map_hist: &[], oct: None, pose: None, root: &root, pts_budget: 1 << 20 }).unwrap();
+        assert_eq!(pts9(&f1), vec![1]);
+        std::fs::write(&file, 0u32.to_le_bytes()).unwrap();
+        let v2 = mk(2, 2, 0);
+        let p2 = parts(&cache, &v2).unwrap();
+        let f2 = frame(&mut c, &Now { view: Some((v2, p2)), map: None, map_hist: &[], oct: None, pose: None, root: &root, pts_budget: 1 << 20 }).unwrap();
+        assert_eq!(pts9(&f2), vec![0]);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
