@@ -314,6 +314,8 @@ struct Logic {
     /// 깊이 확인을 통과하고 ICP 복잡도가 이 값 넘는(점구름이 회전 · 이동을 다 정함) 같은 조각 안 루프는 지금 위치 옮김 크기 문턱(0.3 m · 10° + 지나온 길)을 넘어도 받음.
     /// desk1207a: 문 쪽을 보다 빠르게 돌린 뒤 다시 본 78.2 초 루프가 깊이로 2 cm · 0.5° 안(복잡도 0.71)인데 14° 를 옮겨야 해 되돌려져, 65–80 초 장면이 10–16 cm 어긋난 채 남음
     geo_cx: f32,
+    /// 맞은 점이 이 수 아래인 루프는 옮김이 작아도 깊이 확인을 거침(desk1207a: 맞은 점 30 · ICP 실패 루프, 36 · 깊이 9 cm 어긋난 루프가 옮김이 작다는 까닭으로 들어감)
+    geo_need_inl: f32,
     /// 맡은 조각 붙이기 느슨한 확인: 깊이 확인이 jl_m · jl_deg 안(맞은 비율 geo_inl 넘음)이고 맞은 점 jl_inl 넘는 루프가 연이어 jl_n 개 같은 옮김이면 받음.
     /// 놓친 뒤 시작 자리에 다시 올려 둘 때 처음과 조금 다른 자리 · 방향이면 두 점구름이 덜 겹쳐 ICP 회전이 13–17° 어긋남(desk1206b: 맞은 점 70 루프 10 개가 0.74 m · 62.6° 로 같은 옮김)
     jl_m: f64,
@@ -342,6 +344,12 @@ struct Logic {
     unc_hold: f64,
     /// 이 시각까지 위치만
     unc_until: f64,
+    /// 흔들리는 구간: 최근 unc_win 초 안에 맞은 점 unc_inl 아래 장면이 unc_n 개 이상이면 그 동안 장면도 위치만. 놓치기 전 맞은 점 80 아래 장면이
+    /// 1 초 넘게 띄엄띄엄 나오고 그 사이 장면은 틀린 위치(desk1207a: 19 · 20 · 21 · 22 초에 하나씩, 22 초 장면이 1.2 m 어긋나게 쌓인 뒤 25 초에 놓침)
+    unc_win: f64,
+    unc_n: usize,
+    /// 맞은 점 unc_inl 아래 장면 시각(최근 unc_win 초)
+    unc_low: VecDeque<f64>,
     /// 깊이 다리: br_max 초 안에 위치 추적이 다시 시작하고, 모든 단계에서 ICP 맞은 비율 ≥ br_inl · 방향(위 축 회전) 정보 ≥ br_rot(m², 점당) · 구조 복잡도 ≥ br_cplx 이면 그 위치에서 같은 지도로 이어 감.
     /// 정보 행렬 고윳값이 br_weak_rot(회전, m²) · br_weak_t(이동, 합 1 비율)보다 작은 축은 추측에 묶음. 추측 = 회전 등속 · 이동은 등속 × br_tv(0 = 멈춤:
     /// 놓치기 직전 흔들린 장면의 이동 속도가 틀려 등속이면 1.1 초 다리 이동 오차 0.64 m, 멈춤이면 0.26 m)
@@ -397,6 +405,10 @@ struct Logic {
     prev_corr: Tf,
     /// 지난 노드 뒤 가장 큰 위치 추적 공분산
     cov_acc: Option<[f64; 36]>,
+    /// 지난 노드 뒤 가장 적은 위치 추적 맞은 점. unc_inl 아래면 노드 링크 공분산을 (unc_inl / 이 수)² 배(최대 cov_weak_max): 빠르게 돌려 번진 구간의 위치 추적을
+    /// 덜 믿어 루프가 그 구간에서 어긋남을 고침(desk1207a: 74–77 초 맞은 점 27–56 구간이 30–50 cm 틀렸는데 루프 고침이 고르게 나뉘어 문 쪽 지도가 두 겹)
+    inl_min: i32,
+    cov_weak_max: f64,
     /// 보낸 노드 위치(지도 몸체 축)
     sent_nodes: BTreeMap<i32, Tf>,
     /// 맡아 둔 노드 id → 그 노드를 기준으로 맡긴 장면 수
@@ -452,6 +464,7 @@ impl Logic {
             geo_deg: 3.0,
             geo_inl: 0.4,
             geo_cx: 0.5,
+            geo_need_inl: 60.0,
             jl_m: 0.1,
             jl_deg: 20.0,
             jl_inl: 60.0,
@@ -468,6 +481,9 @@ impl Logic {
             unc_inl: 80,
             unc_hold: 1.0,
             unc_until: f64::NEG_INFINITY,
+            unc_win: 3.0,
+            unc_n: 3,
+            unc_low: VecDeque::new(),
             br_max: 3.0,
             br_inl: 0.3,
             br_rot: 0.02,
@@ -513,6 +529,8 @@ impl Logic {
             map_id: 0,
             prev_corr: Tf::ID,
             cov_acc: None,
+            inl_min: i32::MAX,
+            cov_weak_max: 100.0,
             sent_nodes: BTreeMap::new(),
             held_nodes: BTreeMap::new(),
             hyps: VecDeque::new(),
@@ -560,6 +578,7 @@ impl Logic {
         self.map_id = 0;
         self.prev_corr = Tf::ID;
         self.cov_acc = None;
+        self.inl_min = i32::MAX;
         self.prev_pose = Tf::NULL;
         self.prev_t = -1.0;
         self.has_good_depth = false;
@@ -1030,6 +1049,10 @@ impl Logic {
         // 맞는 루프가 RGBD/OptimizeMaxError 로 거부되고 틀린 루프는 그래프를 끌어당김
         if new_map {
             self.cov_acc = None;
+            self.inl_min = i32::MAX;
+        }
+        if !pose.is_null() {
+            self.inl_min = self.inl_min.min(info.inliers);
         }
         if let Some(c) = info.cov {
             let c0 = c[0];
@@ -1052,10 +1075,15 @@ impl Logic {
             unsafe { rs_snapshot(h) };
             let lp0 = self.poses();
             let c0 = self.map_corr().unwrap_or(Tf::ID);
-            let cov = if self.cov_acc.is_none() || new_map { info.cov } else { self.cov_acc };
+            let mut cov = if self.cov_acc.is_none() || new_map { info.cov } else { self.cov_acc };
+            if let Some(c) = cov.as_mut().filter(|_| !new_map && self.inl_min < self.unc_inl) {
+                let k = (self.unc_inl as f64 / self.inl_min.max(1) as f64).powi(2).min(self.cov_weak_max);
+                c.iter_mut().for_each(|v| *v *= k);
+            }
             unsafe { rs_process(h, !pose.is_null() as c_int, pose.0.as_ptr(), cov.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()), node as c_int) };
             if node {
                 self.cov_acc = None;
+                self.inl_min = i32::MAX;
             }
             let cur = self.last_id();
             // 남은 지도 노드(가만히 있어 새 노드가 앞 노드에 합쳐졌으면 앞 노드, 점구름도 그 노드 것을 그대로 둠)
@@ -1140,7 +1168,7 @@ impl Logic {
                     why = "맞은 노드 점구름 없음".into();
                 }
                 let geo = vm >= 0.0 && vm <= self.geo_m && vd <= self.geo_deg && vinl >= self.geo_inl;
-                let need_geo = !same || dm > 0.1 || dd > 5.0;
+                let need_geo = !same || dm > 0.1 || dd > 5.0 || inl < self.geo_need_inl;
                 // 같은 옮김 가설: 맞은 점이 많은 루프마다 지도 보정 바뀜 X 를 모아 두고, 같은 종류의 최근 것부터 지금 위치에서 견줘 연이어 맞는 수를 셈
                 let hyp = same || join;
                 let (mut n_agree, mut n_hi) = (0, 0);
@@ -1329,6 +1357,13 @@ impl Logic {
 
         if lost || info.inliers < self.unc_inl {
             self.unc_until = t + self.unc_hold;
+            self.unc_low.push_back(t);
+        }
+        while self.unc_low.front().is_some_and(|&x| t - x > self.unc_win) {
+            self.unc_low.pop_front();
+        }
+        if self.unc_low.len() >= self.unc_n {
+            self.unc_until = self.unc_until.max(t + self.unc_hold);
         }
         let held = !self.anchored && !pose.is_null() && !info.lost && !new_map && self.held_nodes.contains_key(&self.held_last);
         out.flags = if lost { LOST } else { 0 } | if new_map { NEW_MAP } else { 0 } | if corrected { MAP_CORRECTED } else { 0 } | if held { HELD } else { 0 } | if self.n_imu > 0 { GRAVITY } else { 0 }
