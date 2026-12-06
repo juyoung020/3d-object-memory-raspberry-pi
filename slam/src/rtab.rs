@@ -325,7 +325,8 @@ struct Logic {
     /// 놓친 지 이 시간(초) 안인 조각만(demo1205: 38 초 맡은 조각은 깊이로도 맞는 루프 3 개로 붙여도 조각 안이 틀어져 있어 18–62 % 가 이중 지도)
     jl_gap: f64,
     /// 깊이로 확인할 수 없는 장면(ICP 복잡도 jv_cx 아래: 책상 면처럼 평평해 회전이 70–160° 로 튐)의 맡은 조각 붙이기: 맞은 점 jl_inl 넘는 루프가
-    /// 연이어 jv_n 개 jv_m m · jv_deg° 안의 같은 옮김이면 받음(jl_gap 안에 놓친 조각만. 보드 실시간: 시작 자리로 돌아와 맞은 점 80–155 루프 12 개가 0.22 m · 35.6° 로 같은 옮김)
+    /// 연이어 jv_n 개 jv_m m · jv_deg° 안의 같은 옮김이면 받음(jl_gap 안에 놓친 조각만. 보드 실시간: 시작 자리로 돌아와 맞은 점 80–155 루프 12 개가 0.22 m · 35.6° 로 같은 옮김).
+    /// 같은 조각 안 루프도 ICP 가 된 장면이면 같게(desk1207b: 시작 자리 책상으로 돌아와 맞은 점 300 넘는 루프 20 개가 0.37 m · 5° 로 같은 옮김인데 깊이 확인이 회전 5.9° 어긋남으로 모두 되돌려 두 겹)
     jv_cx: f32,
     jv_n: i32,
     jv_m: f64,
@@ -1206,13 +1207,13 @@ impl Logic {
                     }
                 }
                 let mut n_flat = 0;
-                if join && self.held_gap <= self.jl_gap && inl >= self.jl_inl && vcx < self.jv_cx {
+                if (join && self.held_gap <= self.jl_gap || same && vm >= 0.0) && inl >= self.jl_inl && vcx < self.jv_cx {
                     while self.flat.front().is_some_and(|x| t - x.t > self.join_win) {
                         self.flat.pop_front();
                     }
                     let (x, w) = (c1m * c0.inv(), c0 * pose);
                     self.flat.push_back(JoinHyp { t, same, x, inl });
-                    for it in self.flat.iter().rev() {
+                    for it in self.flat.iter().rev().filter(|it| it.same == same) {
                         let dx = (it.x * w).inv() * (x * w);
                         if dx.norm() > self.jv_m || dx.rot_deg() > self.jv_deg {
                             break;
@@ -1233,7 +1234,9 @@ impl Logic {
                 if consensus {
                     self.hyps.clear();
                     self.loose.clear();
-                    self.flat.clear();
+                    if ok {
+                        self.flat.clear(); // 깊이 확인에 막혀 못 받은 합의는 평평한 장면 수를 이어 셈
+                    }
                 }
                 let mut ts = 0.0;
                 let to_t = if unsafe { rs_stamp(h, to, &mut ts) } != 0 { ts - self.t_first } else { 0.0 };
