@@ -328,6 +328,10 @@ struct Logic {
     /// 연이어 jv_n 개 jv_m m · jv_deg° 안의 같은 옮김이면 받음(jl_gap 안에 놓친 조각만. 보드 실시간: 시작 자리로 돌아와 맞은 점 80–155 루프 12 개가 0.22 m · 35.6° 로 같은 옮김).
     /// 같은 조각 안 루프도 ICP 가 된 장면이면 같게(desk1207b: 시작 자리 책상으로 돌아와 맞은 점 300 넘는 루프 20 개가 0.37 m · 5° 로 같은 옮김인데 깊이 확인이 회전 5.9° 어긋남으로 모두 되돌려 두 겹)
     jv_cx: f32,
+    /// 같은 조각 안 루프는 맞은 점 jv_inl_same 넘고 ICP 복잡도 jv_cx_same 아래면 평평한 장면 합의에 셈(desk1206c 270–285 초: 다시 붙은 뒤 맞은 점 48–54 ·
+    /// 복잡도 0.13 · 0.25 루프가 두 기준 노드에서 0.06 m · 16.5° 로 같은 옮김인데 받지 못해 끝 장면이 두 겹)
+    jv_inl_same: f32,
+    jv_cx_same: f32,
     jv_n: i32,
     jv_m: f64,
     jv_deg: f64,
@@ -472,6 +476,8 @@ impl Logic {
             jl_n: 3,
             jl_gap: 10.0,
             jv_cx: 0.2,
+            jv_inl_same: 40.0,
+            jv_cx_same: 0.3,
             jv_n: 6,
             jv_m: 0.05,
             jv_deg: 2.0,
@@ -1207,7 +1213,7 @@ impl Logic {
                     }
                 }
                 let mut n_flat = 0;
-                if (join && self.held_gap <= self.jl_gap || same && vm >= 0.0) && inl >= self.jl_inl && vcx < self.jv_cx {
+                if join && self.held_gap <= self.jl_gap && inl >= self.jl_inl && vcx < self.jv_cx || same && vm >= 0.0 && inl >= self.jv_inl_same && vcx < self.jv_cx_same {
                     while self.flat.front().is_some_and(|x| t - x.t > self.join_win) {
                         self.flat.pop_front();
                     }

@@ -2332,7 +2332,9 @@ const CEIL_BIN_M: f64 = 0.1;
 const CEIL_HITS: u32 = 2;
 const CEIL_CUT_M: f64 = 0.1;
 const CEIL_FLOOR_M: f64 = 1.5;
-const CEIL_TILT_DEG: f64 = 45.0;
+/// 천장 면 법선은 지도 위쪽과 이 각도(°) 안만: 45° 까지 받으면 문 쪽을 볼 때 문 위 벽 · 문 너머 방을 비스듬히 자른 면(지도 위쪽과 35–44°)을
+/// 천장으로 잡아 벽 윗부분 점 3–20 만 개를 지웠다(desk1206c · desk1207a · desk1207b, 시작 장면이 거의 수평). 진짜 천장은 11° 안팎
+const CEIL_TILT_DEG: f64 = 20.0;
 
 /// 면: 단위 법선 n(위쪽) · n·p = d
 type Plane = (V3, f64);
