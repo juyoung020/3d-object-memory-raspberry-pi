@@ -1611,8 +1611,8 @@ function updateLabels() {
         }
       }
     }
-    // room boxes: the room name as the robot memory gave it (rooms.rs: "office", "kitchen 2", "room 3" without enough cues)
-    if (opt("g_rooms")) for (const r of view.rooms || []) if (r.bbox) put("rb" + r.id, r.name || "room " + r.id, [(r.bbox[0] + r.bbox[2]) / 2, (r.bbox[1] + r.bbox[3]) / 2, monoUni.zhi.value * 0.55], "room");
+    // room name as the robot memory gave it (rooms.rs: "office", "kitchen 2", "room 3" without enough cues), with the labels or the room boxes
+    if (opt("g_rooms") || opt("c_labels")) for (const r of view.rooms || []) if (r.bbox) put("rb" + r.id, r.name || "room " + r.id, [(r.bbox[0] + r.bbox[2]) / 2, (r.bbox[1] + r.bbox[3]) / 2, monoUni.zhi.value * 0.55], "room");
     if (trajInfo && opt("g_agents")) { put("traj", `${robotLabel()} ${trajInfo.len.toFixed(1)} m`, trajInfo.last, "traj"); put("tstart", "start", trajInfo.start, "tstart"); }
     if (opt("c_llabels")) {
       const b = contentBox();
