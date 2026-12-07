@@ -1194,6 +1194,7 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
     let mut people: (f64, Vec<bool>) = (f64::NEG_INFINITY, vec![]); // 마지막으로 분할을 돌린 장면 시각과 사람 화소(점 지도에서 뺌)
     let mut z0: Option<f64> = None;
     let mut h_hold: Option<f64> = None; // 바닥 높이 원점을 다시 정하는 동안 쓰는 카메라 높이(수평 맞춤 직전 값)
+    let mut z0_wait: usize = 0; // 바닥 높이 원점을 기다린 장면 수
     let mut clock = Clock::default();
     let mut nkf: u32 = 0;
     let mut cam_json = json!(null);
@@ -1552,13 +1553,19 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
                 }
             }
             let h_now = cam_height(&hist_h);
-            // 바닥 높이 원점: 수평이 정해진 뒤 카메라 높이 표본이 Z0_SAMPLES 장 모이면 그 중앙값으로 한 번 정하고 지도를 다시 쌓음.
-            // 한 장면 값은 화면 아래쪽에 책상이 보였나 바닥이 보였나로 0.5 ~ 2.2 m 오간다. 정하기 전에는 수평 맞춤 직전 높이(처음에는 지금 값)
-            if leveled && z0.is_none() && hist_h.len() >= Z0_SAMPLES {
-                z0 = Some(p[2] - h_now);
-                h_hold = None;
-                (kfs.dirty, force_rb) = (true, true);
-                common::info!("바닥 높이 정함: 카메라가 바닥 위 {h_now:.2} m({Z0_SAMPLES} 장 중앙값)");
+            // 바닥 높이 원점: 수평이 정해진 뒤 카메라 높이 표본이 Z0_SAMPLES 장 모이면 그 중앙값으로, 바닥이 덜 보였어도 Z0_SAMPLES 장(약 1 초)이
+            // 지나면 그때 쓰던 높이(수평 맞춤 직전 값, 처음에는 모인 표본의 중앙값 · 없으면 1.4 m)로 한 번 정하고 지도를 다시 쌓음.
+            // 한 장면 값은 화면 아래쪽에 책상이 보였나 바닥이 보였나로 0.5 ~ 2.2 m 오간다: 정한 뒤에는 그대로 둔다
+            // (책상 앞 시작에서 바닥을 못 본 채 높이를 장면마다 따라가면, 아래를 본 몇 장으로 지도 높이가 0.88 m 바뀌어 두 겹이 됨)
+            if leveled && z0.is_none() {
+                z0_wait += 1;
+                if hist_h.len() >= Z0_SAMPLES || z0_wait >= Z0_SAMPLES {
+                    let h = if hist_h.len() >= Z0_SAMPLES { h_now } else { h_hold.unwrap_or(h_now) };
+                    z0 = Some(p[2] - h);
+                    (h_hold, z0_wait) = (None, 0);
+                    (kfs.dirty, force_rb) = (true, true);
+                    common::info!("바닥 높이 정함: 카메라가 바닥 위 {h:.2} m(바닥 표본 {} 장)", hist_h.len());
+                }
             }
             let z0v = z0.unwrap_or(p[2] - h_hold.unwrap_or(h_now));
             // 실시간 스트림: 받는 스레드가 다음 장면부터 이 회전 · 원점으로 위치를 바로 냄(이 장면은 아직 아무도 안 냈으면 아래에서)
