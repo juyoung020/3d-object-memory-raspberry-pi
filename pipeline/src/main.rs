@@ -1193,9 +1193,6 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
     let mut hist_h: Vec<f64> = vec![];
     let mut people: (f64, Vec<bool>) = (f64::NEG_INFINITY, vec![]); // 마지막으로 분할을 돌린 장면 시각과 사람 화소(점 지도에서 뺌)
     let mut z0: Option<f64> = None;
-    let mut alt: std::collections::VecDeque<(f64, f64)> = Default::default(); // 바닥 높이계: (시각, 지도 위 카메라 높이 − 잰 카메라 높이)
-    let (mut alt_off, mut alt_t) = (0.0f64, f64::NAN); // 지금 쓰는 높이 고침과 그 시각(ALT_RATE 로 천천히 따라감)
-    let mut alt_p: Option<V3> = None; // 직전 장면 위치(위치 추적이 한 번에 튀었나)
     let mut h_hold: Option<f64> = None; // 바닥 높이 원점을 다시 정하는 동안 쓰는 카메라 높이(수평 맞춤 직전 값)
     let mut clock = Clock::default();
     let mut nkf: u32 = 0;
@@ -1341,7 +1338,6 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
             if rb_job.is_none() && !behind && kfs.dirty && z0.is_some() && a.rebuild_every > 0.0 && (force_rb || if det_rb { t - rb_t0 >= a.rebuild_every } else { last_rebuild.elapsed().as_secs_f64() >= a.rebuild_every }) {
                 force_rb = false;
                 UPS.lock().unwrap().retain(|s, _| kfs.kfs().iter().any(|k| k.seq == *s));
-                FLOORS.lock().unwrap().retain(|s, _| kfs.kfs().iter().any(|k| k.seq == *s));
                 let snap = snapshot(&kfs, &stream_fix, z0.unwrap_or(0.0));
                 // 점 지도는 다시 쌓기를 기다리지 않고 지금 바로 청크 자세만 고침(점유 격자 · 물체만 작업 스레드가 다시 쌓음)
                 if let Some(p) = pw.as_mut() {
@@ -1403,9 +1399,6 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
                 stream_fix = fix;
                 leveled = true;
                 UPS.lock().unwrap().clear(); // 장면별 '위'는 옛 좌표의 위
-                FLOORS.lock().unwrap().clear();
-                (alt_off, alt_t, alt_p) = (0.0, f64::NAN, None);
-                alt.clear();
                 tilt_c = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
                 big_tilt.clear();
                 z0 = Some(mv(&stream_fix, &raw.1)[2] - cam_height(&hist_h)); // 바닥 높이 원점도 새 좌표로
@@ -1470,9 +1463,6 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
                             // 장면별로 바닥에 맞춰 둔 '위'는 기울어진 처음 가정 좌표의 위라 버림(남기면 다시 쌓을 때 그 장면들을 다시 기울여
                             // 처음 구간의 책상 · 모니터가 0.7 ~ 0.9 m 떠 카메라가 그 사이를 지나감)
                             UPS.lock().unwrap().clear();
-                            FLOORS.lock().unwrap().clear();
-                            (alt_off, alt_t, alt_p) = (0.0, f64::NAN, None);
-                            alt.clear();
                             tilt_c = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]; // 바닥 기울기 고침도 옛 좌표 몫
                             big_tilt.clear();
                             (kfs.dirty, force_rb) = (true, true);
@@ -1539,7 +1529,6 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
                 (z > 0.2 && z < MAX_DEPTH_M).then(|| [(u as f64 - cx) / fx * z, (v as f64 - cy) / fy * z, z])
             };
             let mut below = vec![];
-            let mut floor_seen = false;
             let up_c = [r[2][0], r[2][1], r[2][2]]; // 세계 z 를 카메라 좌표로(Rᵀ·ẑ)
             for v in (h / 2..h).step_by(16) {
                 for u in (8..w).step_by(16) {
@@ -1560,7 +1549,6 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
                 let ch = (1..63).rev().find(|&i| bins[i - 1] + bins[i] + bins[i + 1] >= need).map_or(0.0, |i| 0.3 + (i as f64 + 0.5) * 0.04);
                 if (0.5..2.5).contains(&ch) && !no_map {
                     hist_h.push(ch);
-                    floor_seen = true;
                 }
             }
             let h_now = cam_height(&hist_h);
@@ -1572,34 +1560,7 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
                 (kfs.dirty, force_rb) = (true, true);
                 common::info!("바닥 높이 정함: 카메라가 바닥 위 {h_now:.2} m({Z0_SAMPLES} 장 중앙값)");
             }
-            // 바닥 높이계: 위치 추적의 높이는 놓쳤다 다시 시작할 때마다 어긋나 쌓인다. 바닥이 보인 장면마다 (지도 위 높이 − 잰 높이)를 모아
-            // 최근 ALT_WIN_S 초 중앙값만큼 높이를 내림(다시 쌓을 때는 장면마다 그 시각 주변 값으로, snapshot)
-            // 위치 추적이 한 번에 ALT_JUMP_M 넘게 옮겨지면(지도 이어 붙임 · 루프 클로저) 카메라는 그대로이고 지도 위 높이만 바뀐 것:
-            // 어긋남(지도 위 높이 − 잰 높이)도 같은 만큼 옮김(보이는 높이가 이어지고, 아래 문턱도 그 값 기준)
-            if let Some(q) = alt_p.filter(|q| norm(&sub(&p, q)) > ALT_JUMP_M) {
-                let dz = p[2] - q[2];
-                alt_off += dz;
-                alt.iter_mut().for_each(|a| a.1 += dz);
-            }
-            alt_p = Some(p);
-            // 잰 바닥이 지금 고침보다 ALT_GATE_M 넘게 높으면 버림: 화면 아래가 책상 · 의자로 덮이면 책상 윗면(바닥 위 약 0.75 m)을 바닥으로 잼.
-            // 더 낮은 바닥은 받음(바닥 아래에는 면이 없음): 책상 앞에서 시작해 원점(z0)을 책상 윗면으로 정했어도 진짜 바닥이 보이면 내려감
-            // (보드 실시간 녹화: 책상에서 시작해 카메라가 바닥 위 0.60 m 로 정해지고, 바닥을 비춘 뒤에도 그대로였음)
-            let alt_ok = floor_seen && z0.is_some_and(|z| p[2] - z - h_now - alt_off <= ALT_GATE_M);
-            if let (Some(z), true) = (z0, alt_ok) {
-                alt.push_back((t, p[2] - z - h_now));
-            }
-            while alt.front().is_some_and(|a| t - a.0 > ALT_WIN_S) && alt.len() > 1 {
-                alt.pop_front();
-            }
-            // 보이는 위치가 한 번에 뛰지 않게 고침은 초당 ALT_RATE m 까지만 바꿈(다시 쌓을 때는 장면마다 바로 그 값)
-            if z0.is_some() && !alt.is_empty() {
-                let target = median(alt.iter().map(|a| a.1));
-                let step = if alt_t.is_nan() { f64::INFINITY } else { ALT_RATE * (t - alt_t).clamp(0.0, 1.0) };
-                alt_off += (target - alt_off).clamp(-step, step);
-                alt_t = t;
-            }
-            let z0v = z0.map_or(p[2] - h_hold.unwrap_or(h_now), |z| z + alt_off);
+            let z0v = z0.unwrap_or(p[2] - h_hold.unwrap_or(h_now));
             // 실시간 스트림: 받는 스레드가 다음 장면부터 이 회전 · 원점으로 위치를 바로 냄(이 장면은 아직 아무도 안 냈으면 아래에서)
             let pose_first = early_pose_on && POSE_FIX.lock().unwrap().replace((stream_fix, z0v)).is_none();
             let pwc = [p[0], p[1], p[2] - z0v];
@@ -1623,9 +1584,6 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
             // 보관 장면에 이때 고친 카메라 자세의 위(카메라 좌표)를 붙여 둠: 다시 쌓을 때 노드가 움직여도 같은 기울기 고침을 다시 함
             if let Some(kf) = &keep {
                 UPS.lock().unwrap().insert(kf.seq, [r[2][0], r[2][1], r[2][2]]); // Rᵀ·ẑ
-                if alt_ok {
-                    FLOORS.lock().unwrap().insert(kf.seq, h_now);
-                }
             }
             if let (Some(p), true) = (pw.as_mut(), map_ok) {
                 // 깊이·사진은 이 뒤 본 스레드가 쓰지 않으므로 복사 없이 넘김
@@ -2009,47 +1967,10 @@ fn fast_pose(pp: &Path, t: f64, ts: f64, twc: &slam::register::Tf) {
 }
 
 static UPS: std::sync::Mutex<std::collections::BTreeMap<u64, V3>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
-/// 보관 장면에서 바닥이 보였을 때 잰 카메라 높이(바닥 높이계)
-static FLOORS: std::sync::Mutex<std::collections::BTreeMap<u64, f64>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
-
-/// 가운데 값(없으면 0)
-fn median(it: impl Iterator<Item = f64>) -> f64 {
-    let mut v: Vec<f64> = it.collect();
-    if v.is_empty() {
-        return 0.0;
-    }
-    let mid = v.len() / 2;
-    *v.select_nth_unstable_by(mid, |x, y| x.partial_cmp(y).unwrap()).1
-}
-
-/// 바닥 높이계로 장면마다 높이를 고침: 그 장면 시각 ± ALT_WIN_S/2 안에서 바닥이 보인 장면들의 (지도 위 높이 − 잰 높이) 중앙값만큼 내림.
-/// 그 안에 바닥이 안 보였으면 시각이 가장 가까운 고침을 그대로 씀
-fn floor_alt(snap: &mut Snap) {
-    let floors = FLOORS.lock().unwrap();
-    let d: Vec<(f64, f64)> = snap.iter().filter_map(|(kf, _, p)| floors.get(&kf.seq).map(|h| (kf.t, p[2] - h))).collect();
-    drop(floors);
-    if d.is_empty() {
-        return;
-    }
-    let offs: Vec<f64> = snap
-        .iter()
-        .map(|(kf, _, _)| {
-            let near = d.iter().filter(|x| (x.0 - kf.t).abs() <= ALT_WIN_S / 2.0);
-            if near.clone().next().is_some() {
-                return median(near.map(|x| x.1));
-            }
-            let c = d.iter().min_by(|a, b| (a.0 - kf.t).abs().partial_cmp(&(b.0 - kf.t).abs()).unwrap()).unwrap().0;
-            median(d.iter().filter(|x| (x.0 - c).abs() <= ALT_WIN_S / 2.0).map(|x| x.1))
-        })
-        .collect();
-    for ((_, _, p), o) in snap.iter_mut().zip(offs) {
-        p[2] -= o;
-    }
-}
 
 fn snapshot(kfs: &kfstore::KfStore, fix: &M3, z0: f64) -> Snap {
     let ups = UPS.lock().unwrap();
-    let mut snap = kfs.kfs()
+    let snap = kfs.kfs()
         .iter()
         .filter(|kf| kfs.usable(kf))
         .map(|kf| {
@@ -2069,7 +1990,6 @@ fn snapshot(kfs: &kfstore::KfStore, fix: &M3, z0: f64) -> Snap {
         })
         .collect::<Snap>();
     drop(ups);
-    floor_alt(&mut snap);
     snap
 }
 
@@ -2313,14 +2233,6 @@ const CEIL_MIN_M: f64 = 0.8;
 const LOOK_UP_DEG: f64 = 20.0;
 /// 바닥 높이 원점을 정하는 데 모으는 카메라 높이 표본 수(장면마다 화면 아래쪽 점으로 잰 값, 중앙값을 씀)
 const Z0_SAMPLES: usize = 15;
-/// 바닥 높이계가 높이 어긋남을 재는 시간 폭(초): 이 안의 (지도 위 높이 − 잰 높이) 중앙값
-const ALT_WIN_S: f64 = 2.0;
-/// 바닥 높이계 고침을 보이는 위치에 옮기는 빠르기(m/s)
-const ALT_RATE: f64 = 0.3;
-/// 장면 사이 위치가 이만큼(m) 넘게 옮겨지면 위치 추적이 튄 것으로 보고 바닥 높이계 고침을 튄 높이만큼 함께 옮김
-const ALT_JUMP_M: f64 = 0.3;
-/// 바닥 높이계: 잰 높이 어긋남이 지금 고침과 이만큼(m) 넘게 다르면 그 장면 값은 버림(책상 윗면을 바닥으로 잰 경우)
-const ALT_GATE_M: f64 = 0.3;
 /// 실시간 카메라(IMU 없음): 시작 장면을 수평으로 보고, 바닥 합의는 이 각도(°) 이하의 기울기만 고침
 const LIVE_LEVEL_MAX_DEG: f64 = 10.0;
 /// 시작 장면을 수평으로 볼 때 바닥 후보 면은 가정한 위에서 이 각도(°) 안만: 50° 까지 받으면 숙여 든 카메라에 비스듬히 보인 벽(45° 안팎)이
