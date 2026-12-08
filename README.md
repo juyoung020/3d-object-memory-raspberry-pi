@@ -83,22 +83,25 @@ target/release/ondevice --slam "--tum data/d435/rgbd_dataset_freiburg3_office_sy
 
 ## 보드에서 실행 — Raspberry Pi 5 + DX-M1 + D435
 
-보드도 같은 한 명령입니다: D435 → 위치 추적 → 물체 기억 → 뷰어가 한 프로세스. 보드 실행 파일은 Rust 이고, 함께 링크하는 것은 NPU 런타임(DXRT)과 C 표준 라이브러리뿐입니다(설치: [docs/board_bridge.md](docs/board_bridge.md)).
+D435 → 위치 추적 → 물체 기억 → 뷰어가 한 프로세스입니다. 보드 실행 파일은 Rust 이고, 함께 링크하는 것은 NPU 런타임(DXRT) · RTAB-Map · C 표준 라이브러리입니다(설치: [docs/board_bridge.md](docs/board_bridge.md)). 모든 설정은 스크립트 기본값이라 인자 없이 실행합니다.
 
-```bash
-cargo build --release --no-default-features --features dxrt   # target/release/ondevice (D435 입력은 rsdriver: V4L2 직접)
-# 모델 기본값: ~/models/objectsam-416_640.dxnn(분할) · siglip2-vision_npu.dxnn(이름), 이름 표 vocab/indoor.voc
-target/release/ondevice --slam "--realsense --config docs/rtabmap_pi.ini --send-every 2 --reset-file data/memory/live/reset.req" \
-    --every 1 --live 1 --rt auto --mlock --npu-jobs 1 --max-depth 3.5 --out data/memory/live \
-    --serve "8091 --bind 0.0.0.0"     # 같은 네트워크의 PC·폰에서 http://<보드 주소>:8091
-```
+| 하고 싶은 것 | 명령(보드의 `~/ondevice-scene-memory` 에서) |
+|---|---|
+| **한 번에 다 켜기**(VNC + 위치 · 물체 기억 · 뷰어 서버 + 보드 화면에 뷰어) | `bash scripts/board_demo.sh` (Ctrl+C 로 모두 끝냄, 기록 `data/memory/live.log`) |
+| 위치 · 물체 기억 · 뷰어 서버만 | `bash scripts/board_run.sh` → PC · 폰 브라우저 `http://<보드 주소>:8091` |
+| 보드 화면(HDMI)에 뷰어 | `bash scripts/board_view.sh` |
+| 보드 화면을 PC 로(VNC) | `bash scripts/board_vnc.sh` → PC 의 TigerVNC Viewer 에서 `<보드 주소>:1` |
+| 빌드 | `cargo build --release -j2 --no-default-features --features dxrt,rtabmap` |
+
+- **기본값:** 분할 `~/models/objectsam-416_640.dxnn`(ObjectSAM) · 사진 벡터 `~/models/siglip2-vision_npu.dxnn` · 이름 표 `vocab/indoor.voc` · 뷰어 `:8091` · 루프 후보 MegaLoc + XFeat 검증. IMU(ICM-42688-P, `/dev/i2c-1`)가 없으면 카메라만으로 돕니다.
+- **VNC 처음 한 번:** `sudo apt install tigervnc-scraping-server` 후 `tigervncpasswd` 로 접속 비밀번호를 정합니다. 뷰어는 색을 전체 색으로 둡니다(자동 화질은 색을 줄여 점 지도 색이 뭉개짐: TigerVNC Viewer 는 Options → Compression 에서 자동 선택을 끄고 Full color, RealVNC Viewer 는 `-Quality=High`).
 
 - **D435 입력:** 리눅스 빌드는 `rsdriver`(V4L2 · UVC 직접, Rust)로 카메라를 엽니다. 제어 기본값은 librealsense 2.59.1 과 같습니다([docs/realsense_input.md](docs/realsense_input.md)). 장면 시각은 컬러 장치 시각에 첫 장면에서 한 번 정한 시스템 시계 차이를 더한 값입니다.
 
 - **아무 말로 찾기(보드):** 물체 기억은 기본으로 `~/models/siglip2-vision_npu.dxnn`(NPU) 사진 벡터를 남기고, 뷰어에 `--search-model <text_model_fp16.onnx 와 tokenizer.json 이 든 폴더>` 를 더합니다. 보드는 글 인코더를 Rust 로 계산하고(질의 하나 약 75 ms), PC 는 ONNX Runtime 으로 계산합니다. 확인 값은 [docs/npu_models.md](docs/npu_models.md) "글 인코더".
 - **움직일 때 번지면:** `--slam "… --exposure 8 --gain 110"` 으로 컬러 노출을 8 ms 로 고정합니다(기본은 자동 노출).
 
-- **보드 화면에서 볼 때:** `chromium --password-store=basic http://127.0.0.1:8091`(키링 암호 창이 브라우저를 막지 않게). 보드 GPU 에서는 점 섞기 · EDL 패스를 끄고 한 번에 그립니다(점 크기 · 화질은 그대로). 주소 뒤 `?metrics=1` 이면 2 초마다 그리기 · 지연 · 프레임 간격 · 긴 작업 · 메모리를 서버 로그에 남깁니다.
+- **보드 화면 뷰어:** `board_view.sh` 는 Chromium 앱 창을 코어 0 · 1 에 묶어 띄웁니다. 보드 GPU 에서는 점 섞기 · EDL 패스를 끄고 한 번에 그립니다(점 크기 · 화질은 그대로). 주소 뒤 `?metrics=1` 이면 2 초마다 그리기 · 지연 · 프레임 간격 · 긴 작업 · 메모리를 서버 로그에 남깁니다.
 - **보드 메모리:** 무거운 실행(위치 + 분할)은 한 번에 둘까지 두세요(8 GB 에서 셋이면 메모리가 모자라 프로세스가 강제 종료됨).
 
 ## 주요 옵션 (ondevice)
@@ -136,10 +139,10 @@ target/release/ondevice --slam "--realsense --config docs/rtabmap_pi.ini --send-
 
 ## 시연 순서 — 보드, 손에 든 카메라로 방 한 바퀴
 
-1. 보드에서 `IMU= bash scripts/board_run.sh`(카메라만, 분할 YOLO26-seg, 뷰어 `:8091`). PC · 폰 브라우저로 `http://<보드 주소>:8091`.
+1. 보드에서 `bash scripts/board_demo.sh`. 노트북은 TigerVNC Viewer 로 `<보드 주소>:1` 에 붙어 보드 화면의 뷰어를 봅니다(PC · 폰 브라우저 `http://<보드 주소>:8091` 도 됨).
 2. 카메라를 수평으로 들고 3 초 멈춘 뒤 시작합니다. 지도가 기울어 보이면 수평으로 든 채 `Level`.
 3. 천천히 걷고 천천히 돕니다(빨리 돌면 위치를 놓침). 위쪽에 주황 띠가 뜨면 이미 지도에 있는 곳으로 돌아가 잠깐 멈춥니다(붙으면 띠가 사라지고 원뿔이 파랑).
-4. 예비(실시간이 흔들릴 때): 미리 같은 방을 돈 녹화를 실시간 속도로 재생 `IMU= bash scripts/board_run.sh --rec ~/rec/<이름>`. 녹화는 실시간 실행에 `SLAM_EXTRA="--record ~/rec/<이름>"` 을 붙여 만듭니다(뷰어를 띄운 채 녹화, demo1205 는 111 초 동안 장면 빈틈 0.53 초 한 번).
+4. 예비(실시간이 흔들릴 때): 미리 같은 방을 돈 녹화를 실시간 속도로 재생 `bash scripts/board_run.sh --rec ~/rec/<이름>`. 녹화는 실시간 실행에 `SLAM_EXTRA="--record ~/rec/<이름>"` 을 붙여 만듭니다(뷰어를 띄운 채 녹화, demo1205 는 111 초 동안 장면 빈틈 0.53 초 한 번).
 
 설명 문서: 연결·루프 클로저·다시 쌓기는 [docs/bridge.md](docs/bridge.md), 뷰어 세부는 [viewer/sgview/README.md](viewer/sgview/README.md).
 

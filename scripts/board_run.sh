@@ -5,8 +5,9 @@
 # IMU 융합 모드가 기본(IMU=/dev/i2c-1, 장치가 없으면 카메라 전용). 카메라 전용으로: IMU= bash scripts/board_run.sh
 # 위치 프로그램에 더 줄 인자: SLAM_EXTRA(예: "--stats /tmp/st.csv")
 # 루프 클로저: RTAB-Map 낱말 + MegaLoc 후보 · XFeat 검증(모델 $M/megaloc_168x224.dxnn · megaloc_head_pca1024.bin · xfeat_480x640.dxnn, 없으면 시작하지 않음)
+# 인자 없이 `bash scripts/board_run.sh` 가 시연 설정 그대로. 한 번에 VNC · 보드 화면 뷰어까지 켜려면 scripts/board_demo.sh
 # 기본 모델(MODELS=~/models):
-#   - 분할: yolo26-s-seg_640x640.dxnn (COCO 80 종, NPU). 이름은 검출 클래스(보드 실시간 시험에서 ObjectSAM + 사진 이름은 비닐봉지 · 담요로 틀림)
+#   - 분할: objectsam-416_640.dxnn (ObjectSAM, 종류 없이 물체 윤곽, NPU). 이름은 사진 벡터가 가장 닮은 vocab/indoor.voc 낱말
 #   - 사진 벡터: siglip2-vision_npu.dxnn (NPU 만, 입력은 32×32 조각 64 개). 분할과 같은 NPU 에서 함께 돈다(분할은 --npu-jobs 장까지 겹쳐 올림)
 #   - 뷰어 검색 글 인코더: $M/siglip2(text_model_fp16.onnx 의 가중치를 Rust 로 계산, tokenizer.json)
 # 실시간 설정: --rt auto(장면 받는 스레드만 SCHED_FIFO, 코어 3) · --mlock. 추론 스레드와 DXRT 런타임 스레드는 보통 스케줄.
@@ -16,7 +17,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 M=${MODELS:-$HOME/models}
 export ONDEVICE_MODELS=$M
-SEG=${SEG:-$M/yolo26-s-seg_640x640.dxnn}
+SEG=${SEG:-$M/objectsam-416_640.dxnn}
 EMB=${EMB:-$M/siglip2-vision_npu.dxnn}
 OUT=${OUT:-data/memory/live}
 IMU=${IMU-/dev/i2c-1}; [ -n "$IMU" ] && [ ! -e "$IMU" ] && IMU=
