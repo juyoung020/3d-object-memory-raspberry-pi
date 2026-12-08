@@ -275,7 +275,7 @@ controls.update();
 // screen axes (planTheta). Drag pans, the wheel zooms; the map shows the floor 2D map as a light background and the 3D points only
 // in PLAN_BAND (no floor, no ceiling). 3D: the orbit view (drag orbits).
 const FOV_3D = 42, FOV_PLAN = 6, PLAN_BAND = [0.1, 1.9];
-let planMode = QS.get("view") !== "3d";
+let planMode = QS.get("view") === "plan";   // opens in 3D Follow (the Follow box is on by default); ?view=plan or the Plan button for the floor plan
 function setPlan(on, redraw = true) {
   planMode = on; camera.fov = on ? FOV_PLAN : FOV_3D; camera.updateProjectionMatrix();
   controls.enableRotate = !on; controls.mouseButtons.LEFT = on ? THREE.MOUSE.PAN : THREE.MOUSE.ROTATE; controls.touches.ONE = on ? THREE.TOUCH.PAN : THREE.TOUCH.ROTATE;
