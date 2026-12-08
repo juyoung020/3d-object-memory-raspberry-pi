@@ -7,7 +7,8 @@
 <style>
   :root { --bg0:#0b0e14; --bg1:#1b2130; --panel:rgba(20,24,33,.78); --ink:#e8ebf2; --mute:#8d95a8; --line:rgba(255,255,255,.08); --acc:#6aa8ff; }
   html, body { margin:0; height:100%; color:var(--ink); font:13px/1.45 "Segoe UI", system-ui, -apple-system, sans-serif; overflow:hidden;
-    background:radial-gradient(ellipse 120% 90% at 50% 45%, #f7f8fa 0%, #e6e9ef 70%, #d9dde5 100%); }   /* light paper in both views (as ConceptGraphs / HOV-SG figures): photo-coloured points read better than on black */
+    background:radial-gradient(ellipse 120% 90% at 50% 45%, #1b212b 0%, #12161d 70%, #0c0f14 100%); }   /* dark page by default (as the Meridian viewer); Light button / ?theme=light = light paper */
+  body.light { background:radial-gradient(ellipse 120% 90% at 50% 45%, #f7f8fa 0%, #e6e9ef 70%, #d9dde5 100%); }
   #view { position:absolute; inset:0; }
   canvas { display:block; }
   #boot { position:absolute; inset:0; display:flex; align-items:center; justify-content:center; pointer-events:none; color:var(--mute); font-size:14px; letter-spacing:.08em; z-index:3; transition:opacity .4s; }
@@ -25,9 +26,9 @@
   .lbl.gfloor, .lbl.groom { background:none; border:none; box-shadow:none; backdrop-filter:none; -webkit-backdrop-filter:none; padding:0 2px; color:#e6e9f0; text-shadow:0 1px 3px rgba(0,0,0,.9); }
   .lbl.gfloor { font-size:15px; font-weight:700; transform:translate(-50%,-130%); }
   .lbl.groom { font-size:12px; font-weight:600; transform:translate(-50%,-125%); } .lbl.groom span { font-weight:500; color:#9aa3b5; margin-left:4px; }
-  .lbl.gobj { display:flex; align-items:center; gap:8px; padding:4px 10px 4px 4px; border-radius:7px; background:rgba(28,32,42,.88); border:1px solid rgba(255,255,255,.09); transform:translate(12px,-50%); line-height:1.15; }
-  .lbl.gobj img { width:34px; height:34px; object-fit:cover; border-radius:4px; background:#11151e; }
-  .lbl.gobj b { display:block; font-size:12.5px; font-weight:700; color:#f1f3f8; } .lbl.gobj span { display:block; font-size:10.5px; color:#8d95a8; }
+  .lbl.gobj { display:flex; align-items:center; gap:6px; padding:3px 8px 3px 3px; border-radius:6px; background:rgba(22,26,34,.86); border:1px solid rgba(255,255,255,.09); transform:translate(10px,-50%); line-height:1.1; }
+  .lbl.gobj img { width:24px; height:24px; object-fit:cover; border-radius:3px; background:#11151e; }
+  .lbl.gobj b { display:block; font-size:11px; font-weight:700; color:#f1f3f8; } .lbl.gobj span { display:block; font-size:9.5px; color:#8d95a8; }
   #card { position:absolute; top:64px; right:14px; width:300px; box-sizing:border-box; z-index:7; background:var(--panel); border:1px solid var(--line); border-radius:14px; padding:12px 14px;
     backdrop-filter:blur(14px); -webkit-backdrop-filter:blur(14px); box-shadow:0 10px 40px rgba(0,0,0,.45); display:none; }
   body.panel-open #card { right:348px; }
@@ -146,7 +147,7 @@
 <button id="b_level" title="Level: hold the camera level, then press to turn the map so the current camera pose is horizontal" aria-label="Level the map"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 12h18"/><circle cx="12" cy="12" r="3"/></svg>Level</button>
 <div id="cam"><div class="hd">Camera</div><img id="cam_img" alt="live camera"></div>
 <div id="card"></div>
-<div id="tools"><button id="b_top" title="Floor plan: straight down, turned to the room walls (T)">Plan</button><button id="b_fit" title="3D orbit view; press again to follow the handheld camera (F)">3D</button><button id="b_demo" title="Slow auto-rotate (R)">Demo</button><button id="b_q" title="Rendering quality">High</button><button id="b_panel" title="Settings (G)">Settings</button></div>
+<div id="tools"><button id="b_top" title="Floor plan: straight down, turned to the room walls (T)">Plan</button><button id="b_fit" title="3D orbit view; press again to follow the handheld camera (F)">3D</button><button id="b_demo" title="Slow auto-rotate (R)">Demo</button><button id="b_q" title="Rendering quality">High</button><button id="b_theme" title="Dark / light page">Light</button><button id="b_panel" title="Settings (G)">Settings</button></div>
 <div id="panel">
   <div id="status">waiting for view.json …</div>
   <div id="hud" class="mono"></div>
@@ -196,7 +197,7 @@
     <label class="row"><input type="checkbox" id="g_objs" checked> Objects</label>
     <label class="row"><input type="checkbox" id="g_thumbs" checked> Object photos</label>
     <label class="row"><input type="checkbox" id="g_agents" checked> Agent trajectory</label>
-    <label class="row"><input type="checkbox" id="g_rooms"> Rooms</label>
+    <label class="row"><input type="checkbox" id="g_rooms" checked> Rooms</label>
     <label class="row"><input type="checkbox" id="g_intra" checked> Doors · object relations (on, near)</label>
     <label class="row"><input type="checkbox" id="g_inter" checked> Floor → room → object edges</label>
     <div class="num">Objects layer z [m] <input type="number" id="n_objz" value="3" min="0" max="10" step="0.1"></div>
@@ -519,7 +520,21 @@ function objVisible(o) {
 
 // ---------------- map ----------------
 let mapState = null;   // {w, h, rgba, tex, mesh, ver, key}
-const OCC_GREY = 168;   // occupied 2D map cell (PGM 0 = occupied, 205 = unknown, 254 = free)
+const OCC_GREY = 168;
+// page theme: dark by default (as the Meridian viewer), ?theme=light or the Light button for light paper
+let darkPage = QS.get("theme") !== "light";
+// 2D map material: the cell data stays light grey (the wall redraw reads OCC_GREY); on the dark page the shader paints free cells dark
+// blue-grey and occupied cells light blue-grey
+const mapDark = { value: darkPage ? 1 : 0 };
+function mapMat(tex) {
+  const m = new THREE.MeshBasicMaterial({ map:tex, side:THREE.DoubleSide, alphaTest:0.5 });
+  m.onBeforeCompile = sh => {
+    sh.uniforms.uMapDark = mapDark;
+    sh.fragmentShader = "uniform float uMapDark;\n" + sh.fragmentShader.replace("#include <map_fragment>",
+      "#include <map_fragment>\nif (uMapDark > 0.5) diffuseColor.rgb = diffuseColor.r > 0.8 ? vec3(0.133, 0.161, 0.212) : vec3(0.47, 0.59, 0.69);");
+  };
+  return m;
+}   // occupied 2D map cell (PGM 0 = occupied, 205 = unknown, 254 = free)
 function paintRows(px, y0, y1) {   // px = PGM rows y0..y1; texture row 0 = min y
   const { w, h, rgba } = mapState;
   for (let r = y0; r <= y1; r++) {
@@ -544,7 +559,7 @@ async function loadMap() {
     const tex = new THREE.DataTexture(rgba, w, h, THREE.RGBAFormat);
     tex.magFilter = THREE.NearestFilter; tex.minFilter = THREE.NearestFilter;
     const res = g.resolution;
-    const mesh = new THREE.Mesh(new THREE.PlaneGeometry(w * res, h * res), new THREE.MeshBasicMaterial({ map:tex, side:THREE.DoubleSide, alphaTest:0.5 }));
+    const mesh = new THREE.Mesh(new THREE.PlaneGeometry(w * res, h * res), mapMat(tex));
     mesh.position.set(g.origin[0] + w * res / 2, g.origin[1] + h * res / 2, 0);
     gMap.add(mesh);
     mapState = { w, h, rgba, tex, mesh, ver, key, res, ox:g.origin[0], oy:g.origin[1] };
@@ -588,7 +603,7 @@ function drawAligned() {
     dropAligned();
     const out = new Uint8Array(W * H * 4), tex = new THREE.DataTexture(out, W, H, THREE.RGBAFormat);
     tex.magFilter = THREE.NearestFilter; tex.minFilter = THREE.NearestFilter;
-    const mesh = new THREE.Mesh(new THREE.PlaneGeometry(W * res, H * res), new THREE.MeshBasicMaterial({ map:tex, side:THREE.DoubleSide, alphaTest:0.5 }));
+    const mesh = new THREE.Mesh(new THREE.PlaneGeometry(W * res, H * res), mapMat(tex));
     gMap.add(mesh);
     alignState = { W, H, out, tex, mesh };
   }
@@ -1409,16 +1424,15 @@ function drawGraph() {
     }
     trajInfo = { len, last:[last[0], last[1], 0.1], start:[s0[0], s0[1], 0.1] };
   }
-  // rooms in the map (plan slide 7): blue box from the floor to about the ceiling over each room's floor range, teal outline on the
-  // floor, orange square at each door. Drawn with "Rooms", with or without the graph layers
+  // rooms in the map (as the Meridian viewer): teal outline on the floor over each room's floor range, orange square at each door.
+  // Drawn with "Rooms", with or without the graph layers
   if (view && opt("g_rooms")) {
-    const H = monoUni.zhi.value, box = [], flo = [], door = [];
+    const flo = [], door = [];
     for (const r of view.rooms || []) {
       if (!r.bbox) continue;
       const [x0, y0, x1, y1] = r.bbox, c = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
       for (let i = 0; i < 4; i++) {
         const a = c[i], b = c[(i + 1) % 4];
-        box.push(a[0], a[1], 0, b[0], b[1], 0, a[0], a[1], H, b[0], b[1], H, a[0], a[1], 0, a[0], a[1], H);
         flo.push(a[0], a[1], 0.02, b[0], b[1], 0.02);
       }
     }
@@ -1426,7 +1440,7 @@ function drawGraph() {
       const h = Math.max(0.2, d.width || 0.8) / 2, [x, y] = d.pos;
       door.push(x - h, y - h, 0.03, x + h, y - h, 0.03, x + h, y - h, 0.03, x + h, y + h, 0.03, x + h, y + h, 0.03, x - h, y + h, 0.03, x - h, y + h, 0.03, x - h, y - h, 0.03);
     }
-    for (const [arr, col, op] of [[box, 0x3b82f6, 0.55], [flo, 0x2dd4bf, 0.9], [door, 0xf59e0b, 0.95]]) {
+    for (const [arr, col, op] of [[flo, 0x2dd4bf, 0.9], [door, 0xf59e0b, 0.95]]) {
       if (!arr.length) continue;
       const g = new THREE.BufferGeometry(); g.setAttribute("position", new THREE.BufferAttribute(new Float32Array(arr), 3));
       gGraph.add(new THREE.LineSegments(g, new THREE.LineBasicMaterial({ color:col, transparent:true, opacity:op })));
@@ -2045,9 +2059,24 @@ addEventListener("keydown", e => {
 });
 
 // floor: fine grid that fades into the fog + a faint pad under the map (contact shadow), both well below the map's contrast on the light page
-const grid = new THREE.GridHelper(80, 160, 0xb9c0cc, 0xcfd4dd); grid.rotation.x = Math.PI / 2; grid.position.z = -0.02;
-grid.material.transparent = true; grid.material.opacity = 0.45; grid.material.depthWrite = false; scene.add(grid);
+let grid = null;
 scene.fog = new THREE.Fog(0xe6e9ef, 10, 45);   // built-in materials (grid, lines, robot)
+// page theme: page background (CSS), floor grid and fog colours, 2D map colours (shader uniform)
+function applyTheme() {
+  document.body.classList.toggle("light", !darkPage);
+  $("b_theme").textContent = darkPage ? "Light" : "Dark";
+  const at = grid ? [grid.position.x, grid.position.y] : [0, 0];
+  if (grid) { scene.remove(grid); grid.geometry.dispose(); grid.material.dispose(); }
+  grid = darkPage ? new THREE.GridHelper(80, 160, 0x323a48, 0x232a35) : new THREE.GridHelper(80, 160, 0xb9c0cc, 0xcfd4dd);
+  grid.rotation.x = Math.PI / 2; grid.position.set(at[0], at[1], -0.02);
+  grid.material.transparent = true; grid.material.opacity = darkPage ? 0.6 : 0.45; grid.material.depthWrite = false; scene.add(grid);
+  grid.visible = !planMode;
+  scene.fog.color.setHex(darkPage ? 0x12161d : 0xe6e9ef);
+  mapDark.value = darkPage ? 1 : 0;
+  invalidate();
+}
+applyTheme();
+$("b_theme").onclick = () => { darkPage = !darkPage; applyTheme(); };
 const floorPad = (() => {
   const c = document.createElement("canvas"); c.width = c.height = 256; const g = c.getContext("2d");
   const r = g.createRadialGradient(128, 128, 10, 128, 128, 128); r.addColorStop(0, "rgba(40,50,70,0.10)"); r.addColorStop(0.55, "rgba(40,50,70,0.06)"); r.addColorStop(1, "rgba(0,0,0,0)");
@@ -2304,7 +2333,7 @@ function applyMapDelta(d) {
     if (mapState) { mapState.tex.dispose(); mapState.mesh.geometry.dispose(); mapState.mesh.material.dispose(); gMap.remove(mapState.mesh); }
     const rgba = new Uint8Array(d.w * d.h * 4), tex = new THREE.DataTexture(rgba, d.w, d.h, THREE.RGBAFormat);
     tex.magFilter = THREE.NearestFilter; tex.minFilter = THREE.NearestFilter;
-    const mesh = new THREE.Mesh(new THREE.PlaneGeometry(d.w * res, d.h * res), new THREE.MeshBasicMaterial({ map:tex, side:THREE.DoubleSide, alphaTest:0.5 }));
+    const mesh = new THREE.Mesh(new THREE.PlaneGeometry(d.w * res, d.h * res), mapMat(tex));
     gMap.add(mesh);
     mapState = { w:d.w, h:d.h, rgba, tex, mesh, ver:d.ver, key:"", res, ox:g.origin[0], oy:g.origin[1] };
     whole = true;
@@ -2578,7 +2607,7 @@ function onMapEvent(d) {
     for (let i = 0; i < d.w * d.h; i++) { rgba[4*i] = rgba[4*i+1] = rgba[4*i+2] = 205; rgba[4*i+3] = 0; }   // unknown = transparent
     const tex = new THREE.DataTexture(rgba, d.w, d.h, THREE.RGBAFormat);
     tex.magFilter = THREE.NearestFilter; tex.minFilter = THREE.NearestFilter;
-    const mesh = new THREE.Mesh(new THREE.PlaneGeometry(d.w * d.res, d.h * d.res), new THREE.MeshBasicMaterial({ map:tex, side:THREE.DoubleSide, alphaTest:0.5 }));
+    const mesh = new THREE.Mesh(new THREE.PlaneGeometry(d.w * d.res, d.h * d.res), mapMat(tex));
     mesh.position.set(d.ox + d.w * d.res / 2, d.oy + d.h * d.res / 2, 0);
     gMap.add(mesh);
     mapState = { w:d.w, h:d.h, rgba, tex, mesh, ver:"live", key, res:d.res, ox:d.ox, oy:d.oy };
