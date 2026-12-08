@@ -28,6 +28,9 @@ const NAME_GAP_HI: f32 = 0.10;
 const NAME_FALLOFF: f32 = 0.035;
 /// A stored name the query was read as with at least this share is a hit ("마우스" → mouse, "티비" → tv · monitor)
 pub const NAME_MIN_P: f32 = 0.2;
+/// Nothing over the thresholds: the NEAR_K objects with the highest picture cosine (above 0) come back as "near" ("tv" → the monitors,
+/// whose pictures sit at p 0.0005–0.002 under DIRECT_MIN)
+pub const NEAR_K: usize = 3;
 /// Word vectors the query is read against (`--vocab`, made ahead of time): set when the encoder loads
 static READ_VOCAB: std::sync::OnceLock<Vec<(String, Arc<Vec<f32>>)>> = std::sync::OnceLock::new();
 
@@ -321,6 +324,15 @@ pub fn search(root: &Path, view: &serde_json::Value, q: &str, enc: Encode, k: us
                 "score": r4(score), "cos": r4(c.unwrap_or(0.0)), "p_name": r4(pn), "p_look": r4(pl), "by": if pn >= pl { "name" } else { "look" }})));
         }
     }
+    if hits.is_empty() && tq.is_some() {
+        let mut near: Vec<(f32, &serde_json::Value)> = objs.iter().zip(&cos_of).filter_map(|(o, c)| c.filter(|c| *c > 0.0).map(|c| (c, o))).collect();
+        near.sort_by(|a, b| b.0.total_cmp(&a.0));
+        for (c, o) in near.into_iter().take(NEAR_K) {
+            let r4 = |x: f32| (x as f64 * 10000.0).round() / 10000.0;
+            hits.push((false, prob(c), c, serde_json::json!({"id": o["id"], "name": o["name"], "state": o["state"], "pos": o["pos"],
+                "score": r4(prob(c)), "cos": r4(c), "p_name": 0.0, "p_look": r4(prob(c)), "by": "near"})));
+        }
+    }
     hits.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.total_cmp(&a.1)).then(b.2.total_cmp(&a.2)));
     hits.truncate(k);
     let mut read: Vec<(&String, &f32)> = p_names.iter().filter(|(_, p)| **p >= NAME_MIN_P).collect();
@@ -365,6 +377,7 @@ mod tests {
             "의자" => axis(30, 0, 0.17),
             "마실 것" => axis(40, 1, 0.16),
             "고양이" => axis(33, 3, 0.17),
+            "화면" => axis(60, 2, 0.08),
             _ => axis(50, 9, 0.0),
         }))
     }
@@ -417,6 +430,16 @@ mod tests {
         let (root, view) = memory("absent");
         let r = search(&root, &view, "고양이", &enc, 10, None);
         assert!(r["results"].as_array().unwrap().is_empty(), "{r}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn nothing_over_threshold_gives_the_nearest() {
+        // "화면" (screen) leans towards the tv picture but stays under the threshold (cosine 0.08): the tv comes back as "near",
+        // the chair and the cup (cosine 0) do not
+        let (root, view) = memory("near");
+        let r = search(&root, &view, "화면", &enc, 10, None);
+        assert_eq!(ids(&r), vec![(2, "near".to_string())], "{r}");
         let _ = std::fs::remove_dir_all(root);
     }
 

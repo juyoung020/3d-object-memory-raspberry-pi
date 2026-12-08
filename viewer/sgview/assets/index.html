@@ -1826,17 +1826,18 @@ function flyTo(o) {   // keep the compass direction, look down from at least 40�
   const target = new THREE.Vector3(...o.pos);
   autoFit = false; camGoal = { pos:target.clone().addScaledVector(dir, d), target }; invalidate();
 }
-function findShow(r, partial) {   // r.results: letter matches first (score 1, by "name"), then pictures by cosine (score = p = sigmoid(111.83·cos − 16.77), by "look")
+function findShow(r, partial) {   // r.results: letter matches first (score 1, by "name"), then pictures by cosine (score = p = sigmoid(111.83·cos − 16.77), by "look"); none over the threshold: the 3 closest pictures (by "near")
   find.hits = r.results.filter(h => objs.has(h.id)); find.ids = new Set(find.hits.map(h => h.id));
   find.key = find.hits.map(h => h.id + ":" + h.score).join(",");
   const esc = t => String(t).replace(/[&<>"]/g, c => ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;" }[c]));
   const top = Math.max(1e-6, ...find.hits.map(h => h.score)), pct = p => (p * 100).toFixed(p < 0.1 ? 1 : 0) + "%";
   $("f_note").innerHTML = partial ? (find.hits.length ? `${find.hits.length} by name · reading the words…` : "reading the words…")
     : !r.semantic ? "No text model loaded: matching the letters of the stored names only."
+    : find.hits.length && find.hits.every(h => h.by === "near") ? `No clear match · ${find.hits.length} closest`
     : find.hits.length ? `${find.hits.length} match${find.hits.length > 1 ? "es" : ""}` : "Nothing in the memory matches.";
   $("f_list").innerHTML = find.hits.map(h => { const o = objs.get(h.id), img = o.rgbd && o.rgbd.rgb ? photoImg(o.rgbd.rgb) : "<img alt=''>";
     return `<div class="hit${h.id === selected ? " on" : ""}" data-id="${h.id}">${img}<div class="nm"><b>${esc(o.name)}</b> <span>#${h.id} · ${esc(o.state)}</span><div class="bar"><i style="width:${Math.round(h.score / top * 100)}%"></i></div></div>` +
-      `<span class="by" title="name: the stored name holds the query · look: the picture matches the query (p ${h.score}, cos ${h.cos})">${h.by}</span><span class="pc">${pct(h.score)}</span></div>`; }).join("");
+      `<span class="by" title="name: the stored name holds the query · look: the picture matches the query · near: closest picture, under the threshold (p ${h.score}, cos ${h.cos})">${h.by}</span><span class="pc">${pct(h.score)}</span></div>`; }).join("");
   $("f_out").style.display = "block";
   drawHighlight(); drawClasses(); invalidate();
 }

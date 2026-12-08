@@ -7,6 +7,8 @@
 set -euo pipefail
 PORT=${1:-8091}; CORE=${2:-0-1}; DBG=${3:-9222}
 export DISPLAY=${DISPLAY:-:0} XAUTHORITY=${XAUTHORITY:-$HOME/.Xauthority}
+# 한글 입력: 데스크톱과 같은 fcitx5(한글 · Ctrl+Space 또는 한/영 키로 전환). ssh 로 띄워도 입력기에 붙게
+export GTK_IM_MODULE=${GTK_IM_MODULE:-fcitx} QT_IM_MODULE=${QT_IM_MODULE:-fcitx} XMODIFIERS=${XMODIFIERS:-@im=fcitx}
 B=$(command -v chromium || command -v chromium-browser)
 for i in $(seq 1 60); do curl -s -o /dev/null "http://localhost:$PORT/api/mode" && break; sleep 0.5; done
 exec taskset -c "$CORE" nice -n 10 "$B" --app="http://localhost:$PORT/${Q:+?$Q}" --kiosk --noerrdialogs --disable-infobars \
