@@ -341,6 +341,10 @@ struct Logic {
     /// 근처 링크 3 개가 0.83–0.89 m · 47° 로 같은 옮김을 말했으나 맞은 점이 적어 모두 되돌려 지도가 두 겹)
     geo_agree_inl: f32,
     geo_n: i32,
+    /// 위 합의에 세는 깊이 확인 문턱(m, °): 시작 자리로 돌아와 맞은 점 53–69 루프 7 개가 0.08 m · 8–12° 고침을 말하고 깊이 확인이
+    /// 0.06 m · 3.3–3.8° 로 geo_m · geo_deg 를 조금 넘어 모두 되돌려 위치가 흔들렸음(보드 실시간 rec1208c)
+    geo_agree_m: f64,
+    geo_agree_deg: f64,
     jv_m: f64,
     jv_deg: f64,
     /// 깊이 다리 한 단계가 이 속도(m/s · °/s)를 넘게 옮기면 잘못 맞춘 것으로 보고 잇지 않음
@@ -492,6 +496,8 @@ impl Logic {
             jv_n: 6,
             geo_agree_inl: 50.0,
             geo_n: 3,
+            geo_agree_m: 0.1,
+            geo_agree_deg: 5.0,
             jv_m: 0.05,
             jv_deg: 2.0,
             br_v: 1.5,
@@ -1252,7 +1258,7 @@ impl Logic {
                     }
                 }
                 let mut n_geo = 0;
-                if same && geo && inl >= self.geo_agree_inl {
+                if same && vm >= 0.0 && vm <= self.geo_agree_m && vd <= self.geo_agree_deg && vinl >= self.geo_inl && inl >= self.geo_agree_inl {
                     while self.geos.front().is_some_and(|x| t - x.t > self.join_win) {
                         self.geos.pop_front();
                     }

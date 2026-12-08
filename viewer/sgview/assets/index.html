@@ -834,6 +834,9 @@ function subApply(run, reset, ids, vers, ns, poses, gone, dir) {
     c.ver = vers[i];
     if (!DELTA && c.have !== c.ver && (ns[i] > 0 || c.have >= 0)) subFetch(id, c);   // a chunk whose points were all erased (seen empty) still replaces what this page drew
   }
+  subTop = -1e9;
+  for (const c of sub.map.values()) subTop = Math.max(subTop, c.mesh.matrix.elements[14]);
+  camTop = Math.max(camTop, subTop);
   gSub.visible = opt("c_scene"); invalidate();
 }
 // stream mode: a chunk's point file (section 9) → its geometry
@@ -2278,6 +2281,9 @@ function frame(u8) {
   postMessage(out, tr);
 }`;
 let camTop = -1e9;   // highest camera position seen this run (ceiling cut)
+// highest camera of the map chunks (their poses follow loop closures): the ceiling cut never drops below it, so re-sending the trajectory after a
+// loop closure does not hide the top of the map (it used to fall back to the current camera height)
+let subTop = -1e9;
 const dlt = { head:null, objs:new Map(), order:[], traj:{ id:-1, nodes:[] }, on:false, mapWait:null, octWait:[] };
 let DELTA = false;
 function startDelta() {
@@ -2329,7 +2335,7 @@ function applyDelta(m) {
   }
   if (m.traj) {
     const tj = m.traj, a = tj.data;
-    if (tj.from === 0 || tj.id !== dlt.traj.id || tj.from !== dlt.traj.nodes.length) { if (dlt.traj.nodes.length) metEvent("new trajectory"); dlt.traj = { id:tj.id, nodes:[] }; if (tj.from === 0) camTop = -1e9; }
+    if (tj.from === 0 || tj.id !== dlt.traj.id || tj.from !== dlt.traj.nodes.length) { if (dlt.traj.nodes.length) metEvent("new trajectory"); dlt.traj = { id:tj.id, nodes:[] }; if (tj.from === 0) camTop = subTop; }
     const nodes = dlt.traj.nodes, base = nodes.length;
     for (let i = 0; i < a.length / 4; i++) nodes.push({ id:"A" + (base + i), kind:"agent", pos:[a[4 * i + 1], a[4 * i + 2], a[4 * i + 3]], t:a[4 * i] });
   }
