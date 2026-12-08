@@ -8,6 +8,7 @@
 
 ### Added
 - 검색에서 문턱을 넘는 물체가 없으면 사진이 가장 닮은 3 개를 `near` 로 보여 준다("tv" → 모니터).
+- 뷰어 제목 줄에 보드 처리 속도(카메라 장면/초 · NPU 분할 번/초, 1 초마다)가 보인다.
 - `bash scripts/board_demo.sh lab`: 연구실 3층 녹화(카메라만, 8 분)를 실제 속도로 재생해 시연한다.
 - `scripts/board_demo.sh`: 인자 없이 VNC · 위치 · 물체 기억 · 뷰어 서버 · 보드 화면 뷰어를 한 번에 켠다(Ctrl+C 로 모두 끔).
 - `scripts/board_vnc.sh`: 보드 화면(X11 :0)을 TigerVNC 로 와이파이에 내보낸다(`<보드 주소>:1`, 비밀번호 `tigervncpasswd`).

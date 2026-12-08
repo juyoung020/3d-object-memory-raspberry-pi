@@ -1041,6 +1041,7 @@ impl Driver {
             if do_seg {
                 self.last_seg = Some((sf.p, sf.r, 0));
                 self.n_seg += 1;
+                N_SEG.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             } else if let Some(l) = self.last_seg.as_mut() {
                 l.2 += 1;
             }
@@ -1943,7 +1944,29 @@ fn cam_jpg(rgb: &[u8], w: usize, h: usize) -> Vec<u8> {
     b
 }
 
+/// 뷰어 위쪽에 보이는 처리 속도: 받은 카메라 장면 수 · NPU 분할 수(지금까지)
+static N_SEG: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// 1 초마다 다시 잰 (잰 때, 장면 수, 분할 수, 장면/초, 분할/초)
+static RATE: std::sync::Mutex<Option<(Instant, u64, u64, f64, f64)>> = std::sync::Mutex::new(None);
+static N_CAM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// 받은 장면 하나를 세고 지금 처리 속도(장면/초, 분할/초)
+fn rate_tick() -> (f64, f64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let (nc, ns) = (N_CAM.fetch_add(1, Relaxed) + 1, N_SEG.load(Relaxed));
+    let mut r = RATE.lock().unwrap();
+    let now = Instant::now();
+    let (t0, c0, s0, rc, rs) = r.get_or_insert((now, nc, ns, 0.0, 0.0));
+    let dt = now.duration_since(*t0).as_secs_f64();
+    if dt >= 1.0 {
+        (*rc, *rs) = ((nc - *c0) as f64 / dt, (ns - *s0) as f64 / dt);
+        (*t0, *c0, *s0) = (now, nc, ns);
+    }
+    (*rc, *rs)
+}
+
 fn early_pose(pp: &Path, sf: &stream::StreamFrame) {
+    let (rc, rs) = rate_tick();
     let Some((fix, z0v)) = *POSE_FIX.lock().unwrap() else { return };
     let mut last = POSE_LAST.lock().unwrap();
     let ok = !sf.lost() && (!sf.held() || sf.held_live());
@@ -1958,7 +1981,7 @@ fn early_pose(pp: &Path, sf: &stream::StreamFrame) {
         *last = now.clone();
     }
     let Some((cam, pose)) = now.as_ref().or(last.as_ref()) else { return };
-    out::write_direct(pp, out::json_bytes(&json!({"t": sf.t, "cam": cam, "pose": pose, "ok": ok, "held": held, "wall": wall_ms()})));
+    out::write_direct(pp, out::json_bytes(&json!({"t": sf.t, "cam": cam, "pose": pose, "ok": ok, "held": held, "wall": wall_ms(), "rate": {"cam": rc, "seg": rs}})));
 }
 
 /// 장면 사이 위치(IMU 회전, 200 Hz)를 pose.json 으로: early_pose 와 같은 좌표 바꾸기. 같은 프로세스 뷰어가 메모리에서 읽으므로 디스크에는 쓰지 않음
