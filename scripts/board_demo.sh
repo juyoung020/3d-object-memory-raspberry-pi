@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# 시연을 한 번에: VNC 화면 공유(board_vnc.sh) + 위치 · 물체 기억 · 뷰어 서버(board_run.sh, :8091). 뷰어는 노트북 브라우저로 연다(보드 화면에 띄우려면 따로 bash scripts/board_view.sh).
+# 시연을 한 번에: VNC 화면 공유(board_vnc.sh) + 위치 · 물체 기억 · 뷰어 서버(board_run.sh, :8091).
+# 실시간은 노트북 브라우저로 뷰어를 열고, lab(녹화 재생)은 보드 화면에 뷰어(board_view.sh)를 띄워 TigerVNC 로 본다.
 #   bash scripts/board_demo.sh       실시간(D435)
 #   bash scripts/board_demo.sh lab   연구실 3층 녹화(카메라만, ~/rec/trolley1126_move, 8 분)를 트롤리가 움직이기 30 초 전부터 실제 속도 · 15 Hz 로 재생
 #   Ctrl+C 로 모두 끝냄, 실행 기록은 data/memory/live.log
@@ -12,7 +13,9 @@ mkdir -p data/memory
 SRC=(); [ "${1:-}" = lab ] && SRC=(--rec "$HOME/rec/trolley1126_move")
 bash scripts/board_run.sh "${SRC[@]}" > data/memory/live.log 2>&1 &
 RUN=$!
-stop() { trap - INT TERM EXIT; kill -TERM "$RUN" 2>/dev/null; wait; exit 0; }
+VIEW=
+[ "${1:-}" = lab ] && { bash scripts/board_view.sh > /dev/null 2>&1 & VIEW=$!; }
+stop() { trap - INT TERM EXIT; kill -TERM "$RUN" $VIEW 2>/dev/null; wait; exit 0; }
 trap stop INT TERM EXIT
 echo "실행 중: 노트북 · 폰 브라우저에서 http://$(hostname -I | cut -d' ' -f1):8091 (기록 data/memory/live.log)"
 wait "$RUN"
