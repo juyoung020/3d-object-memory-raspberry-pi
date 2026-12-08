@@ -351,7 +351,9 @@ struct Logic {
     /// IMU 없이(카메라만) 지도에 넘기는 위치를 바닥 · 책상 같은 가장 큰 수평면으로 수평 맞춤: 지도 노드마다 깊이 점구름에서 수평면 법선(= 위)을 재
     /// 지금 자세의 위와 어긋난 만큼 lvl_gain(한 번에 lvl_max_deg° 까지, 첫 측정은 다)씩 카메라 위치를 중심으로 돌리고, 같은 위를 노드의 중력 링크로
     /// 붙여 루프 클로저 최적화(GTSAM attitude)가 지난 노드 기울기도 고치게 함. 연구실 트롤리 재생(카메라만): 수평 맞춤 없이는 두 번째 방에서
-    /// 카메라 높이가 0.9 m → 1.5–3.7 m 로 올라감(지도가 20° 넘게 기욺, 앞뒤 기울기 표류가 쌓이고 루프는 돌아와야 고침)
+    /// 카메라 높이가 0.9 m → 1.5–3.7 m 로 올라감(지도가 20° 넘게 기욺, 앞뒤 기울기 표류가 쌓이고 루프는 돌아와야 고침).
+    /// 켜져 있으면 장면에 GRAVITY 를 붙여 받는 쪽이 그대로 수평으로 씀(받는 쪽 첫 장면 똑바름 가정 · 바닥 기울기 고침을 겹쳐 하면
+    /// 같은 재생에서 지도 속 카메라가 22–29° 기울고 카메라 높이 평면이 4° 기욺)
     level_on: bool,
     lvl_gain: f64,
     lvl_max_deg: f64,
@@ -1616,7 +1618,7 @@ impl Logic {
             self.unc_until = self.unc_until.max(t + self.unc_hold);
         }
         let held = !self.anchored && !pose.is_null() && !info.lost && !new_map && self.held_nodes.contains_key(&self.held_last);
-        out.flags = if lost { LOST } else { 0 } | if new_map { NEW_MAP } else { 0 } | if corrected { MAP_CORRECTED } else { 0 } | if held { HELD } else { 0 } | if self.n_imu > 0 { GRAVITY } else { 0 }
+        out.flags = if lost { LOST } else { 0 } | if new_map { NEW_MAP } else { 0 } | if corrected { MAP_CORRECTED } else { 0 } | if held { HELD } else { 0 } | if self.n_imu > 0 || !self.imu_on && self.level_on { GRAVITY } else { 0 }
             | if !lost && t < self.unc_until { UNCERTAIN } else { 0 };
         out.map_id = self.map_id;
         out.looped = looped;

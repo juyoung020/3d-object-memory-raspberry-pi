@@ -1411,10 +1411,10 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
                 force_rb = true;
                 common::info!("수평 버튼: 지금 카메라 자세를 수평으로 삼음(지도를 {tilt:.1}° 돌려 다시 쌓음)");
             }
-            // 위치 쪽이 IMU 로 지도를 중력 수평으로 맞춰 보냄: 받은 그대로 수평(첫 장면 가정 · 바닥 합의 없음, 수평 버튼은 그대로 됨)
+            // 위치 쪽이 IMU 중력 · 수평면으로 지도를 수평으로 맞춰 보냄: 받은 그대로 수평(첫 장면 가정 · 바닥 합의 없음, 수평 버튼은 그대로 됨)
             if gravity && !leveled && a.stream.is_some() {
                 (leveled, upright, refine) = (true, false, false);
-                common::info!("수평: 위치 추적이 IMU 중력으로 맞춘 지도를 그대로 씀");
+                common::info!("수평: 위치 추적이 중력(IMU) · 수평면으로 맞춘 지도를 그대로 씀");
             }
             if std::mem::take(&mut upright) && !leveled {
                 stream_fix = rot_between(&[-raw.0[0][1], -raw.0[1][1], -raw.0[2][1]], &[0.0, 0.0, 1.0]);
@@ -1490,7 +1490,7 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
                 est_traj.push((t, p, r));
                 // 바닥으로 기울기 고침: 세 장마다 바닥 면 법선을 재 고침 회전을 반씩 다가가게(잡음은 누름), 자세에 곱함
                 r = mm(&tilt_c, &r);
-                // IMU 로 중력에 맞춘 지도(GRAVITY)는 위치 쪽이 중력을 지키므로 바닥으로 고치지 않음: 비스듬한 면을 바닥으로 잡으면 고칠수록 더 숙여져
+                // 위치 쪽이 수평으로 맞춘 지도(GRAVITY: IMU 중력 · 수평면)는 위치 쪽이 수평을 지키므로 바닥으로 고치지 않음: 비스듬한 면을 바닥으로 잡으면 고칠수록 더 숙여져
                 // 가만히 있어도 지도가 계단처럼 기울며 겹겹이 쌓였다(위치 쪽 지도 기울기 0.0° 인데 받은 쪽 −30°)
                 if !gravity && nkf % 3 == 0 && !no_map {
                     if let Some(n) = up_normal(&depth, w, h, seq.k, &r, true, 50.0) {
