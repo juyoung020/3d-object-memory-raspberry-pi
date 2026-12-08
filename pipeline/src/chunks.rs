@@ -382,41 +382,6 @@ impl ChunkMap {
         self.t_add += c0.elapsed().as_secs_f64();
     }
 
-    /// above 가 참인(천장 면 근처 · 위) 점을 모든 청크에서 지움(천장을 정한 순간 그 전에 쌓인 천장 점): 지운 점(쌓는 중이면 칸) 수
-    pub fn cut_above(&mut self, above: &dyn Fn(&V3) -> bool) -> usize {
-        let mut n = 0;
-        let vox = self.vox;
-        for c in &mut self.chunks {
-            let wz = |q: [f64; 3]| !above(&add(&mv(&c.r, &q.map(|x| x / 1000.0)), &c.p));
-            let before = n;
-            if let Some(t) = c.tsdf.as_mut() {
-                for (k, blk) in t.blocks.iter_mut() {
-                    let b = unkey(*k);
-                    for z in 0..BS {
-                        for y in 0..BS {
-                            for x in 0..BS {
-                                let v = &mut blk[vi(x, y, z)];
-                                let q = [(b[0] * BS as i64 + x as i64) as f64, (b[1] * BS as i64 + y as i64) as f64, (b[2] * BS as i64 + z as i64) as f64].map(|i| (i + 0.5) * vox * 1000.0);
-                                if v.w > 0.0 && !wz(q) {
-                                    *v = Vox::default();
-                                    n += 1;
-                                }
-                            }
-                        }
-                    }
-                }
-            } else {
-                let keep = |q: &[i16; 3]| wz([q[0] as f64, q[1] as f64, q[2] as f64]);
-                retain_pts(&mut c.all, &mut c.all_col, keep);
-                n += retain_pts(&mut c.pts, &mut c.col, keep);
-            }
-            if n > before {
-                c.ver += 1;
-            }
-        }
-        n
-    }
-
     /// 닫은 청크 점 가운데 이 장면에서 빈 곳으로 보인 점을 세고 CARVE_N 번 넘은 점을 지움(CARVE_*): 지운 수
     fn carve(&mut self, r: &M3, pwc: &V3, f: &Frame) -> usize {
         let c0 = std::time::Instant::now();

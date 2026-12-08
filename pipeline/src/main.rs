@@ -1596,10 +1596,6 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
                 // 깊이·사진은 이 뒤 본 스레드가 쓰지 않으므로 복사 없이 넘김
                 let rgb_pts = std::mem::take(&mut *rgb);
                 p.frame(r, pwc, drop_people(std::mem::take(&mut *depth), person), rgb_pts, w, h, keep, behind);
-            } else if let (Some(p), true) = (pw.as_mut(), looking_up && leveled && !no_map) {
-                // 위를 보는 장면: 지도에는 안 넣고 천장 높이 찾기에만(천장 면은 위를 볼 때 가장 잘 보임 → 정한 높이 위 점은 모든 장면에서 잘림)
-                let rgb_pts = std::mem::take(&mut *rgb);
-                p.ceil(r, pwc, std::mem::take(&mut *depth), rgb_pts, w, h);
             } else if let Some(kf) = keep {
                 kf.fill(&rgb, &depth);
             }
@@ -2223,19 +2219,10 @@ fn smooth_depth(d: &[f32], w: usize, u: usize, v: usize) -> f32 {
     s / n as f32
 }
 
-/// 천장 면: 카메라보다 CEIL_MIN_M 넘게 위 점에서 RANSAC 으로 넓은 평면(법선이 지도 위쪽과 CEIL_TILT_DEG 안)을 찾아
-/// 점이 장면 점의 2 % · 40 개 넘게 붙으면 후보, CEIL_HITS 장면 연속 같은 면(높이 차 CEIL_BIN_M · 각도 10° 안)이면 천장으로 정한다.
-/// 정한 뒤로는 그 면에서 CEIL_CUT_M 아래보다 위인 점은 지도에 넣지 않는다(지도가 기울어도 면 그대로 자름).
-/// 카메라가 정한 때보다 CEIL_FLOOR_M 넘게 오르내리면(층이 바뀜) 다시 찾는다
 /// 카메라 깊이를 이 거리(m)까지만 씀(D435 깊이 오차 약 6.7 cm @ 4 m)
 const MAX_DEPTH_M: f64 = 4.0;
 /// 바닥 높이 칸이 바닥으로 인정받는 데 필요한 점 몫(화면 아래쪽 점 중)
 const FLOOR_MIN_FRAC: f64 = 0.08;
-/// 정한 천장 면(점 줄이 쓰고 물체 쪽이 읽음)
-static CEIL_TOP: std::sync::Mutex<Option<Plane>> = std::sync::Mutex::new(None);
-/// 천장 면은 카메라 위 이 높이(m) 넘게만: 0.3 m 까지 받으면 선반 · 모니터 윗면 · 책상 밑면을 천장으로 잡아 그 위 점(벽 윗부분 · 선반)을 지웠다
-/// (보드 실시간 0.59 m, 강의실 녹화 0.43 m, 트롤리 0.32 m. 진짜 천장은 손에 든 카메라 위 1.0 ~ 1.2 m)
-const CEIL_MIN_M: f64 = 0.8;
 /// 카메라 시선이 수평보다 이만큼(°) 넘게 위면 그 장면은 지도 · 물체에 넣지 않음(천장)
 const LOOK_UP_DEG: f64 = 20.0;
 /// 바닥 높이 원점을 정하는 데 모으는 카메라 높이 표본 수(장면마다 화면 아래쪽 점으로 잰 값, 중앙값을 씀)
@@ -2247,169 +2234,11 @@ const LIVE_LEVEL_MAX_DEG: f64 = 10.0;
 const UPRIGHT_PLANE_MAX_DEG: f64 = 30.0;
 /// 25° 넘게 기운 바닥 법선을 한 번에 고치기 전에 모으는 수(세 장마다 하나: 15 Hz 에서 약 3 초)
 const BIG_TILT_N: usize = 15;
-const CEIL_BIN_M: f64 = 0.1;
-const CEIL_HITS: u32 = 2;
-const CEIL_CUT_M: f64 = 0.1;
-const CEIL_FLOOR_M: f64 = 1.5;
-/// 천장 면 법선은 지도 위쪽과 이 각도(°) 안만: 45° 까지 받으면 문 쪽을 볼 때 문 위 벽 · 문 너머 방을 비스듬히 자른 면(지도 위쪽과 35–44°)을
-/// 천장으로 잡아 벽 윗부분 점 3–20 만 개를 지웠다(desk1206c · desk1207a · desk1207b, 시작 장면이 거의 수평). 진짜 천장은 11° 안팎
-const CEIL_TILT_DEG: f64 = 20.0;
 
-/// 면: 단위 법선 n(위쪽) · n·p = d
-type Plane = (V3, f64);
-
-#[derive(Default)]
-struct Ceil {
-    z: Option<(Plane, f64)>,   // (천장 면, 정한 때 카메라 높이)
-    cand: Option<(Plane, u32)>,
-    rng: u64,
-    /// 정한 뒤: (위쪽 법선, 카메라에서 천장까지 높이) — 장면마다 카메라 기준으로 면을 다시 놓음(지도가 밀리거나 기울어도 그 장면에서 맞게)
-    rel: Option<(V3, f64)>,
-}
-
-impl Ceil {
-    fn rand(&mut self, n: usize) -> usize {
-        self.rng = self.rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-        ((self.rng >> 33) as usize) % n
-    }
-    /// 위쪽 점에서 가장 많이 붙는 수평에 가까운 면
-    fn fit(&mut self, up: &[V3]) -> Option<(Plane, usize)> {
-        if up.len() < 50 {
-            return None;
-        }
-        let cos_t = CEIL_TILT_DEG.to_radians().cos();
-        let mut best: Option<(Plane, usize)> = None;
-        for _ in 0..80 {
-            let (a, b, c) = (up[self.rand(up.len())], up[self.rand(up.len())], up[self.rand(up.len())]);
-            let mut n = cross(&sub(&b, &a), &sub(&c, &a));
-            let l = norm(&n);
-            if l < 1e-6 {
-                continue;
-            }
-            n = n.map(|x| x / l);
-            if n[2] < 0.0 {
-                n = n.map(|x| -x);
-            }
-            if n[2] < cos_t {
-                continue;
-            }
-            let d = dot(&n, &a);
-            let cnt = up.iter().filter(|p| (dot(&n, p) - d).abs() < 0.04).count();
-            if best.as_ref().is_none_or(|b| cnt > b.1) {
-                best = Some(((n, d), cnt));
-            }
-        }
-        best
-    }
-    /// 이 장면 점(지도 좌표)으로 천장을 찾거나 확인: 막 정했으면 true
-    fn observe(&mut self, cam: &V3, w: &[V3]) -> bool {
-        if let Some((_, cz)) = self.z {
-            if (cam[2] - cz).abs() > CEIL_FLOOR_M {
-                common::info!("천장: 카메라 높이가 {:.2} m 바뀜 → 다시 찾음", cam[2] - cz);
-                self.z = None;
-                self.cand = None;
-                self.rel = None;
-                CEIL_TOP.lock().unwrap().take();
-            } else {
-                self.follow(cam, w);
-                return false;
-            }
-        }
-        // 위쪽 점은 다 모으고(천장은 화면 일부만 차지하기 쉬움) 맞추기는 최대 3,000 개로, 붙은 점 수는 위쪽 점 전체 기준으로 환산
-        let all_up: Vec<V3> = w.iter().filter(|p| p[2] > cam[2] + CEIL_MIN_M).copied().collect();
-        let step = (all_up.len() / 3000).max(1);
-        let up: Vec<V3> = all_up.iter().step_by(step).copied().collect();
-        let need = ((w.len() as f64 * 0.02).max(40.0) / step as f64) as usize; // 점 격자가 듬성(--scene-step 4, 장면당 약 19,000 점)해도 정해지게
-        let f = self.fit(&up);
-        if std::env::var("CEIL_DEBUG").is_ok() {
-            println!("ceildbg up {} need {} best {:?}", up.len(), need, f.map(|(p, n)| (n, p.0[2], p.1 - dot(&p.0, cam))));
-        }
-        let hit = f.filter(|(pl, n)| *n >= need && pl.1 - dot(&pl.0, cam) > CEIL_MIN_M).map(|x| x.0);
-        self.cand = match (hit, self.cand) {
-            (Some(h), Some((c, n))) if (h.1 - dot(&h.0, cam) - (c.1 - dot(&c.0, cam))).abs() <= CEIL_BIN_M && dot(&h.0, &c.0) > 10f64.to_radians().cos() => Some((h, n + 1)),
-            (Some(h), _) => Some((h, 1)),
-            (None, c) => c,
-        };
-        if let Some((pl, n)) = self.cand {
-            if n >= CEIL_HITS {
-                common::info!("천장 정함: 카메라 위 {:.2} m(카메라는 바닥 위 {:.2} m), 기울기 {:.1}°, 면에서 {:.2} m 아래부터 자름", pl.1 - dot(&pl.0, cam), cam[2], pl.0[2].clamp(-1.0, 1.0).acos().to_degrees(), CEIL_CUT_M);
-                self.z = Some((pl, cam[2]));
-                self.rel = Some((pl.0, pl.1 - dot(&pl.0, cam)));
-                *CEIL_TOP.lock().unwrap() = Some(pl);
-                return true;
-            }
-        }
-        false
-    }
-}
-
-impl Ceil {
-    /// 정한 뒤 장면마다: 이 장면 위쪽 점에서 같은 천장(법선 20° · 높이 ± 0.3 m 안)이 보이면 그 면으로, 안 보이면 카메라 기준 높이로 면을 놓는다
-    fn follow(&mut self, cam: &V3, w: &[V3]) {
-        let Some((n0, h0)) = self.rel else { return };
-        let all_up: Vec<V3> = w.iter().filter(|p| dot(&n0, &sub(p, cam)) > h0 - 0.3).copied().collect();
-        let step = (all_up.len() / 3000).max(1);
-        let up: Vec<V3> = all_up.iter().step_by(step).copied().collect();
-        let need = ((w.len() as f64 * 0.01).max(20.0) / step as f64) as usize;
-        let seen = self.fit(&up).filter(|(pl, k)| *k >= need && dot(&pl.0, &n0) > 20f64.to_radians().cos() && (pl.1 - dot(&pl.0, cam) - h0).abs() < 0.3).map(|x| x.0);
-        let pl = match seen {
-            Some(pl) => {
-                // 보인 면으로 법선 · 높이를 천천히 따라감
-                let h = pl.1 - dot(&pl.0, cam);
-                let mut n = add(&n0.map(|x| x * 0.7), &pl.0.map(|x| x * 0.3));
-                let l = norm(&n);
-                n = n.map(|x| x / l);
-                self.rel = Some((n, h0 * 0.7 + h * 0.3));
-                pl
-            }
-            None => (n0, dot(&n0, cam) + h0),
-        };
-        self.z = self.z.map(|z| (pl, z.1));
-        *CEIL_TOP.lock().unwrap() = Some(pl);
-    }
-}
-
-/// 이 점이 정한 천장 면 근처 · 위인가
-fn above_ceil(pl: &Plane, p: &V3) -> bool {
-    dot(&pl.0, p) - pl.1 > -CEIL_CUT_M
-}
-
-/// 점 격자 → 청크 점 지도(격자를 그대로 넘기면 청크가 자기 기준 자세 좌표의 TSDF 에 녹임). 천장 위 화소는 깊이를 지우고 넣는다.
-/// to_map 이 거짓이면 천장 찾기 · 자르기만(위를 보는 장면)
-#[allow(clippy::too_many_arguments)]
-fn chunk_points(k: [f64; 4], g: &PtsGrid, r: &M3, pwc: &V3, cm: &mut chunks::ChunkMap, seq: Option<u64>, ceil: &mut Ceil, to_map: bool) {
-    let [fx, fy, cx, cy] = k;
-    let ax: Vec<f64> = (0..g.gw).map(|gx| ((g.off[0] + gx * g.step) as f64 - cx) / fx).collect();
-    // 지도 높이 = r 셋째 줄 · 카메라 점 + 카메라 높이
-    let pts: Vec<(usize, V3)> = (0..g.gh).flat_map(|gy| {
-        let ay = ((g.off[1] + gy * g.step) as f64 - cy) / fy;
-        let ax = &ax;
-        (0..g.gw).filter_map(move |gx| {
-            let i = gy * g.gw + gx;
-            let z = g.d[i] as f64;
-            (z > 0.0).then(|| (i, [ax[gx] * z, ay * z, z]))
-        })
-    }).collect();
-    let ws: Vec<V3> = pts.iter().map(|p| add(&mv(r, &p.1), pwc)).collect();
-    let locked = ceil.observe(pwc, &ws);
-    let top = ceil.z.map(|z| z.0);
-    if locked {
-        let n = cm.cut_above(&|p: &V3| above_ceil(&top.unwrap(), p));
-        common::info!("천장: 이미 쌓인 점 {n} 개 지움");
-    }
-    if !to_map {
-        return;
-    }
-    let mut d = g.d.clone();
-    if let Some(pl) = top {
-        for ((i, _), w) in pts.iter().zip(&ws) {
-            if above_ceil(&pl, w) {
-                d[*i] = 0.0;
-            }
-        }
-    }
+/// 점 격자 → 청크 점 지도(격자를 그대로 넘기면 청크가 자기 기준 자세 좌표의 TSDF 에 녹임)
+fn chunk_points(k: [f64; 4], g: &PtsGrid, r: &M3, pwc: &V3, cm: &mut chunks::ChunkMap, seq: Option<u64>) {
     let n0 = cm.n_carved;
-    cm.add(seq, r, pwc, &chunks::Frame { k, step: g.step, off: g.off, gw: g.gw, gh: g.gh, d: &d, rgb: &g.rgb, free: &g.free });
+    cm.add(seq, r, pwc, &chunks::Frame { k, step: g.step, off: g.off, gw: g.gw, gh: g.gh, d: &g.d, rgb: &g.rgb, free: &g.free });
     if cm.n_carved > n0 {
         common::info!("점 지도: 빈 곳으로 보인 점 {} 개 지움(지금까지 {} 개, 지우기 합 {:.0} ms)", cm.n_carved - n0, cm.n_carved, cm.t_carve * 1e3);
     }
@@ -2548,7 +2377,6 @@ struct PtsSt {
     t_add: f64,
     t_write: f64,
     nf: u32,
-    ceil: Ceil,
 }
 
 /// 점 줄: 점 고르기·청크 넣기·청크 파일 쓰기를 작업 풀에서 차례대로(스레드 없음). 루프는 장면을 넘기기만 한다.
@@ -2568,7 +2396,7 @@ impl PtsWorker {
     fn new(a: std::sync::Arc<Args>, k: [f64; 4], wait: bool) -> PtsWorker {
         let (json_tx, json_rx) = std::sync::mpsc::channel();
         let chunks = chunks::ChunkMap::new(a.scene_vox, a.pts_obs);
-        let st = PtsSt { a, k, chunks, json_tx, t_grid: 0.0, t_add: 0.0, t_write: 0.0, nf: 0, ceil: Ceil::default() };
+        let st = PtsSt { a, k, chunks, json_tx, t_grid: 0.0, t_add: 0.0, t_write: 0.0, nf: 0 };
         PtsWorker { lane: common::rt::Lane::new("pts", st, 0), json_rx, json: std::cell::RefCell::new(serde_json::Value::Null), wait,
                     dropped: 0, gap: (PTS_GAP_M, PTS_GAP_DEG.to_radians()), last: None, skipped: 0 }
     }
@@ -2604,21 +2432,9 @@ impl PtsWorker {
                 let _ = z.pts.set(Some(g.pack()));
             }
             let c1 = Instant::now();
-            chunk_points(s.k, &g, &r, &pwc, &mut s.chunks, seq, &mut s.ceil, true);
+            chunk_points(s.k, &g, &r, &pwc, &mut s.chunks, seq);
             (s.t_grid, s.t_add, s.nf) = (s.t_grid + (c1 - c0).as_secs_f64(), s.t_add + c1.elapsed().as_secs_f64(), s.nf + 1);
             out::slow(c0);
-        });
-    }
-    /// 위를 보는 장면: 지도에는 넣지 않고 천장 높이 찾기에만 넘김(점 줄이 밀려 있으면 건너뜀)
-    fn ceil(&mut self, r: M3, pwc: V3, depth: Depth, rgb: Vec<u8>, w: usize, h: usize) {
-        if self.lane.pending() as usize >= PTS_QUEUE {
-            give_back(rgb, depth);
-            return;
-        }
-        self.lane.push(move |s: &mut PtsSt| {
-            let g = pts_grid(&s.a, s.k, &depth, &rgb, w, h, None);
-            give_back(rgb, depth);
-            chunk_points(s.k, &g, &r, &pwc, &mut s.chunks, None, &mut s.ceil, false);
         });
     }
     /// 맡아 둘 장면: 점 격자만 만들어 붙이게 넘김
@@ -2640,7 +2456,7 @@ impl PtsWorker {
         let poses: HashMap<u64, (M3, V3)> = snap.iter().map(|(kf, r, p)| (kf.seq, (*r, *p))).collect();
         let snap: Vec<_> = snap.iter().map(|(kf, r, p)| (kf.clone(), *r, *p)).collect();
         self.lane.push(move |s: &mut PtsSt| {
-            let (cm, ceil) = (&mut s.chunks, &mut s.ceil);
+            let cm = &mut s.chunks;
             let n = cm.repose(&poses);
             if std::env::var("MEMMAP_PTS_LOG").is_ok() {
                 common::info!("청크 자세 고침: {n} 개 / 지금까지 {} 개 {:.1} ms", cm.n_repose, cm.t_repose * 1e3);
@@ -2650,7 +2466,7 @@ impl PtsWorker {
                     continue;
                 }
                 if let Some(g) = kf.pts_wait().as_ref().map(PtsGrid::from_z) {
-                    chunk_points(s.k, &g, r, p, cm, Some(kf.seq), ceil, true);
+                    chunk_points(s.k, &g, r, p, cm, Some(kf.seq));
                 }
             }
         });
@@ -2822,13 +2638,6 @@ fn map_frame(_a: &Args, k: [f64; 4], t: f64, r_: &M3, pwc_: &V3, floor_z: f64, d
             continue;
         }
         let border = [x1 <= 1, y1 <= 1, x2 + 1 >= w, y2 + 1 >= h].iter().filter(|b| **b).count();
-        // 천장(정한 높이 위)에 걸친 검출은 물체로 넣지 않음(천장 조명·에어컨 등이 천장 면을 끌고 옴)
-        let ctop = *CEIL_TOP.lock().unwrap();
-        if let Some(pl) = ctop
-            && above_ceil(&pl, &[0, 1, 2].map(|k| pts.iter().map(|q| q.0[k]).sum::<f64>() / pts.len().max(1) as f64))
-        {
-            continue;
-        }
         if let Some(why) = fragment(&pts, floor_z, pwc[2], border) {
             if std::env::var("ONDEVICE_NAME_DEBUG").is_ok() {
                 println!("fragdbg {why}");
