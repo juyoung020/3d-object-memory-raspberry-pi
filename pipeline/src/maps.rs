@@ -248,7 +248,8 @@ pub struct Obj {
     pub last_seen: f64,
     pub miss: u32,
     pub state: &'static str,
-    pub cells: FastMap<u64, OV>,
+    /// 점 칸(OBJ_VOX). 다시 쌓기 중간 상태(Memory 복사)와 나눠 쓰고, 바꿀 때 나눠 쓰는 중이면 그때 복사(Arc::make_mut)
+    pub cells: std::sync::Arc<FastMap<u64, OV>>,
     pub support: FastMap<u64, u32>, // 굵은 칸 → 본 관측 수
     pub crop: Option<Crop>, // 이긴 이름으로 검출된 관측 중 가장 크게 본 장면
     pub crop_area: u32,
@@ -588,7 +589,7 @@ impl Memory {
                 let g = gcell(&c);
                 self.objs.push(Obj {
                     id, name: name.into(), votes: FastMap::default(), score: 0.0, n_obs: 0, first_pos: c, pos: c,
-                    extent: ext, last_seen: stamp, miss: 0, state: "seen", cells: FastMap::default(), support: FastMap::default(),
+                    extent: ext, last_seen: stamp, miss: 0, state: "seen", cells: Default::default(), support: FastMap::default(),
                     crop: None, crop_area: 0, crop_name: String::new(), crop_ver: 0, dirty: true, stamp: 0, n_pts: 0, crop_saved: 0, cells_saved: 0, saved_t: 0.0, last_seg: self.n_seg, segs: vec![],
                     mdirty: true, solid: Default::default(), hist: Default::default(), emb: None, gcell: g,
                 });
@@ -616,7 +617,7 @@ impl Memory {
         for (p, col) in pts {
             let k = key(p, self.vox);
             if !matches!(&cur, Some((ck, _)) if *ck == k) {
-                cur = Some((k, o.cells.entry(k).or_insert(OV { sum: [0.0; 3], n: 0, col: *col, best: f32::MAX })));
+                cur = Some((k, std::sync::Arc::make_mut(&mut o.cells).entry(k).or_insert(OV { sum: [0.0; 3], n: 0, col: *col, best: f32::MAX })));
             }
             let e = &mut *cur.as_mut().unwrap().1;
             e.sum[0] += p[0] as f32;
@@ -901,8 +902,9 @@ impl Memory {
             (&mut r[0], &mut l[drop])
         };
         centers.remove(b.gcell, b.id);
-        for (k, v) in std::mem::take(&mut b.cells) {
-            let e = a.cells.entry(k).or_insert(OV { sum: [0.0; 3], n: 0, col: v.col, best: f32::MAX });
+        let (b_cells, a_cells) = (std::mem::take(&mut b.cells), std::sync::Arc::make_mut(&mut a.cells));
+        for (&k, v) in b_cells.iter() {
+            let e = a_cells.entry(k).or_insert(OV { sum: [0.0; 3], n: 0, col: v.col, best: f32::MAX });
             for c in 0..3 {
                 e.sum[c] += v.sum[c];
             }

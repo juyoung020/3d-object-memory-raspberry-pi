@@ -335,11 +335,14 @@ pub struct ChunkMap {
     /// 빈 곳으로 보여 지운 점 수 · 걸린 시간(초)
     pub n_carved: usize,
     pub t_carve: f64,
+    /// 여러 장면을 한꺼번에 넣는 동안(맡아 둔 장면이 이어짐) 지운 뒤 세계 칸 다시 세기를 미룸: 미룬 것이 있는지
+    batch: bool,
+    batch_dirty: bool,
 }
 
 impl ChunkMap {
     pub fn new(vox: f64, min_obs: u8) -> ChunkMap {
-        ChunkMap { vox, min_obs, run: new_run(), chunks: vec![], next_id: 0, added: HashSet::new(), occ: HashMap::new(), n_repose: 0, t_repose: 0.0, tsdf_peak: 0, n_add: 0, t_add: 0.0, n_carved: 0, t_carve: 0.0 }
+        ChunkMap { vox, min_obs, run: new_run(), chunks: vec![], next_id: 0, added: HashSet::new(), occ: HashMap::new(), n_repose: 0, t_repose: 0.0, tsdf_peak: 0, n_add: 0, t_add: 0.0, n_carved: 0, t_carve: 0.0, batch: false, batch_dirty: false }
     }
 
     pub fn has(&self, seq: u64) -> bool {
@@ -451,7 +454,11 @@ impl ChunkMap {
             }
         }
         if n > 0 {
-            self.dedupe();
+            if self.batch {
+                self.batch_dirty = true;
+            } else {
+                self.dedupe();
+            }
         }
         self.n_carved += n;
         self.t_carve += c0.elapsed().as_secs_f64();
@@ -530,6 +537,18 @@ impl ChunkMap {
         self.n_repose += n;
         self.t_repose += c0.elapsed().as_secs_f64();
         n
+    }
+
+    /// 장면을 한꺼번에 넣기 시작: 끝(end_batch)까지 세계 칸 다시 세기를 미룸(트롤리 재생: 이어진 뒤 맡아 둔 장면 약 800 개를 넣을 때
+    /// 장면마다 다시 세어 점 지도가 5 분 넘게 멈췄음). dedupe 는 닫은 청크 점과 자세만으로 처음부터 세므로 끝에 한 번 세면 결과가 같다
+    pub fn begin_batch(&mut self) {
+        self.batch = true;
+    }
+    pub fn end_batch(&mut self) {
+        self.batch = false;
+        if std::mem::take(&mut self.batch_dirty) {
+            self.dedupe();
+        }
     }
 
     /// 자세를 고친 뒤 세계 칸을 처음부터 다시 셈(청크 id 차례): 청크마다 표면 점 전부를 앞 청크들이 찬 곳에 대어 다시 거른다.

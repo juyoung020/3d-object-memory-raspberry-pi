@@ -25,10 +25,12 @@ SRC="--realsense ${IMU:+--imu $IMU} --config docs/rtabmap_pi.ini --send-every ${
 if [ "${1:-}" = "--tum" ]; then SRC="--tum $2 --rate ${RATE:-1} --config docs/rtabmap_pi.ini --send-every ${SEND_EVERY:-1}"; shift 2; fi
 # 녹화 재생(카메라 + IMU): --rec <녹화 폴더>. rec_dataset.sh 꼴(cam/ + imu0.csv)과 board_all.sh 꼴(폴더 바로 아래 calib.json + imu0.csv) 둘 다.
 # imu0.csv 가 있으면 실시간 --imu 와 같은 융합 길로, 없거나 IMU= 이면 카메라 전용
+# 장면 간격은 실시간 카메라(15 fps)와 같게: 녹화 fps / 15 장에 한 장만(30 Hz 녹화 = 2, STRIDE 로 바꿈)
 if [ "${1:-}" = "--rec" ]; then
   R=$2; shift 2; CAM=$R; [ -f "$R/cam/calib.json" ] && CAM=$R/cam
   CSV=; [ -n "$IMU" ] && [ -f "$R/imu0.csv" ] && CSV=$R/imu0.csv
-  SRC="--rsdrec $CAM ${CSV:+--imu-csv $CSV} --rate ${RATE:-1} --config docs/rtabmap_pi.ini --send-every ${SEND_EVERY:-1} ${SLAM_EXTRA:-}"
+  STRIDE=${STRIDE:-$(awk '!/^#/{n++; if(n==1)a=$1; b=$1; if(n==61)exit} END{s=int((n-1)/(b-a)/15+0.5); print (s<1?1:s)}' "$CAM/rgb.txt")}
+  SRC="--rsdrec $CAM ${CSV:+--imu-csv $CSV} --rate ${RATE:-1} --stride $STRIDE --config docs/rtabmap_pi.ini --send-every ${SEND_EVERY:-1} ${SLAM_EXTRA:-}"
 fi
 RT=${RT:-auto}
 VOCAB=${VOCAB:-vocab/indoor.voc}

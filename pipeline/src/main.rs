@@ -1346,7 +1346,8 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
                 }
                 let (ar, k, next, moved) = (a_rb.clone(), seq.k, mem.next + 100_000, kfs.moved); // 물체 id: 쌓는 동안 실시간에서 생긴 id 와 겹치지 않게
                 kfs.clear_dirty();
-                let cache = rb_cache.clone();
+                // 지난 중간 상태는 새 작업에 넘기고 여기서는 놓는다: 이어 받지 않는 것(처음 달라진 장면 뒤)이 다시 쌓는 동안 남지 않게
+                let cache = rb_cache.take();
                 rb_job = Some(Pending::on(&mut rb_lane, move || { let c_rb = Instant::now(); let r = rebuild_maps(&ar, k, &snap, next, moved, cache); out::slow(c_rb); r }));
                 last_rebuild = Instant::now();
                 (rb_t0, rb_due) = (t, t + a.rebuild_every);
@@ -2042,6 +2043,10 @@ fn rebuild_maps(a: &Args, k: [f64; 4], snap: &Snap, next_id: u32, moved: (f64, f
     for (i, (kf, r, pwc)) in snap.iter().enumerate().skip(start) {
         if i > start && i % ck_every == 0 {
             ckpts.push(std::sync::Arc::new(Ckpt { i, grid: grid.clone(), mem: mem.clone(), traj: traj.clone(), map_traj: map_traj.clone() }));
+            // 쌓는 동안에도 최근 CKPT_KEEP 개만 둔다(물체 기억 복사 하나가 보관 장면 1,300 개쯤에서 330 MB)
+            if ckpts.len() > CKPT_KEEP {
+                ckpts.remove(0);
+            }
         }
         let cd = Instant::now();
         if dec.is_empty() {
@@ -2062,9 +2067,6 @@ fn rebuild_maps(a: &Args, k: [f64; 4], snap: &Snap, next_id: u32, moved: (f64, f
             mem.prune(kf.t);
             mem.merge_pass();
         }
-    }
-    while ckpts.len() > CKPT_KEEP {
-        ckpts.remove(0);
     }
     let last_seq = snap.last().map_or(0, |s| s.0.seq);
     let secs = c0.elapsed().as_secs_f64();
@@ -2466,6 +2468,7 @@ impl PtsWorker {
             if std::env::var("MEMMAP_PTS_LOG").is_ok() {
                 common::info!("청크 자세 고침: {n} 개 / 지금까지 {} 개 {:.1} ms", cm.n_repose, cm.t_repose * 1e3);
             }
+            cm.begin_batch();
             for (kf, r, p) in &snap {
                 if cm.has(kf.seq) {
                     continue;
@@ -2474,6 +2477,7 @@ impl PtsWorker {
                     chunk_points(s.k, &g, r, p, cm, Some(kf.seq));
                 }
             }
+            cm.end_batch();
         });
     }
     /// 밀린 장면 없음(실시간 점 노드 쓰기를 장면마다 해도 줄이 늘지 않을 때)

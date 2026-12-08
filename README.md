@@ -88,6 +88,7 @@ D435 → 위치 추적 → 물체 기억 → 뷰어가 한 프로세스입니다
 | 하고 싶은 것 | 명령(보드의 `~/ondevice-scene-memory` 에서) |
 |---|---|
 | **한 번에 다 켜기**(VNC + 위치 · 물체 기억 · 뷰어 서버 + 보드 화면에 뷰어) | `bash scripts/board_demo.sh` (Ctrl+C 로 모두 끝냄, 기록 `data/memory/live.log`) |
+| 같은 것을 연구실 3층 녹화로(카메라만, 8 분, 트롤리가 움직이기 30 초 전부터 실제 속도 · 15 Hz) | `bash scripts/board_demo.sh lab` (`~/rec/trolley1126_move`) |
 | 위치 · 물체 기억 · 뷰어 서버만 | `bash scripts/board_run.sh` → PC · 폰 브라우저 `http://<보드 주소>:8091` |
 | 보드 화면(HDMI)에 뷰어 | `bash scripts/board_view.sh` |
 | 보드 화면을 PC 로(VNC) | `bash scripts/board_vnc.sh` → PC 의 TigerVNC Viewer 에서 `<보드 주소>:1` |

@@ -1,13 +1,16 @@
 #!/usr/bin/env bash
 # 시연을 한 번에: VNC 화면 공유(board_vnc.sh) + 위치 · 물체 기억 · 뷰어 서버(board_run.sh, :8091) + 보드 화면에 뷰어(board_view.sh).
-#   bash scripts/board_demo.sh   (Ctrl+C 로 모두 끝냄, 실행 기록은 data/memory/live.log)
+#   bash scripts/board_demo.sh       실시간(D435)
+#   bash scripts/board_demo.sh lab   연구실 3층 녹화(카메라만, ~/rec/trolley1126_move, 8 분)를 트롤리가 움직이기 30 초 전부터 실제 속도 · 15 Hz 로 재생
+#   Ctrl+C 로 모두 끝냄, 실행 기록은 data/memory/live.log
 # 뒤에서 띄운 프로그램은 SIGINT 를 무시한 채 시작하므로(비대화 셸 규칙) 끝낼 때는 SIGTERM 을 보낸다
 set -uo pipefail
 cd "$(dirname "$0")/.."
 export DISPLAY=${DISPLAY:-:0} XAUTHORITY=${XAUTHORITY:-$HOME/.Xauthority}
 bash scripts/board_vnc.sh || true
 mkdir -p data/memory
-bash scripts/board_run.sh > data/memory/live.log 2>&1 &
+SRC=(); [ "${1:-}" = lab ] && SRC=(--rec "$HOME/rec/trolley1126_move")
+bash scripts/board_run.sh "${SRC[@]}" > data/memory/live.log 2>&1 &
 RUN=$!
 bash scripts/board_view.sh > /dev/null 2>&1 &
 VIEW=$!

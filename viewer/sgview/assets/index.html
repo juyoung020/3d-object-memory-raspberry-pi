@@ -2501,15 +2501,17 @@ function updateEE() {
   return false;
 }
 function clearEE() { eeN = 0; eeLast = null; if (eeTrace) eeTrace.geometry.setDrawRange(0, 0); invalidate(); }
-// chase view: behind and above the handheld camera (horizontal heading), looking where it looks (heading and up/down), eased
+// chase view: behind and above the handheld camera, looking ahead along its horizontal heading (up/down left out: hand and trolley
+// shake tilt the camera every frame), eased over CHASE_TAU so the view glides instead of trembling with each pose
+const CHASE_TAU = 1.2;
 function stepChase(dt) {
   if (!opt("c_chase") || !view || !view.cam) return false;
   const R = view.cam.R, p = view.cam.pos, f = new THREE.Vector3(R[0][2], R[1][2], 0);
   if (f.lengthSq() < 1e-6) return false;
   f.normalize();
-  const tgt = new THREE.Vector3(p[0] + R[0][2] * 1.5, p[1] + R[1][2] * 1.5, Math.max(p[2] + R[2][2] * 1.5 - 0.35, 0.1));
-  const pos = new THREE.Vector3(p[0] - f.x * 2.4, p[1] - f.y * 2.4, p[2] + 1.4);   // high enough that the handheld marker sits low in the frame
-  const k = 1 - Math.exp(-dt / 0.25);
+  const tgt = new THREE.Vector3(p[0] + f.x * 2.0, p[1] + f.y * 2.0, 1.5);   // between the map and the graph layers (objects 3 m, floor 5 m)
+  const pos = new THREE.Vector3(p[0] - f.x * 9, p[1] - f.y * 9, 9);   // far behind and above the graph layers: the room, the camera and the whole graph in view
+  const k = 1 - Math.exp(-dt / CHASE_TAU);
   controls.target.lerp(tgt, k); camera.position.lerp(pos, k);
   return controls.target.distanceTo(tgt) > 1e-3 || camera.position.distanceTo(pos) > 1e-3;
 }

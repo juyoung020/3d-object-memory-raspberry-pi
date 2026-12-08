@@ -2,8 +2,9 @@
 //! 함수만 내보내고, 장면마다의 판단은 여기서 한다:
 //! - 위치 추적(Odometry) 매 장 + 지도 갱신(Rtabmap::process) DetectionRate 마다(RTAB-Map rtabmap-rgbd_dataset 도구와 같은 순서)
 //! - 손에 든 카메라로 낼 수 없는 속도로 튄 위치 = 놓침
-//! - 놓친 동안: 깊이 다리(깊이 점구름 ICP 로 위치를 이어 감) · 기준 장면으로 다시 잡기 → 못 하면 새 지도(믿는 지도와 이어질 때까지 맡아 둠)
-//! - 루프 문턱: 옮김 크기 · 같은 옮김 합의 · 깊이 확인으로 받을 루프를 고르고, 아니면 그래프를 갱신 전으로 되돌림
+//! - 놓친 동안: 깊이 다리(깊이 점구름 ICP 로 위치를 이어 감) · 기준 장면으로 다시 잡기 → 못 하면 새 지도(믿는 지도와 이어질 때까지 맡아 둠).
+//!   `reset_now` 면 놓친 장면에서 바로 새 지도(RTAB-Map Odom/ResetCountdown=1)
+//! - 루프 클로저: RTAB-Map 이 받은 대로(`rtab_loops`). 끄면 루프 문턱(옮김 크기 · 같은 옮김 합의 · 깊이 확인)으로 고르고 아니면 그래프를 갱신 전으로 되돌림
 //! - 그래프 블록(새로 생기거나 움직인 노드)을 받는 쪽(물체 기억 줄)에 보냄
 //!
 //! IMU(있으면): 표본마다 원본 IMUFilter(상보 필터)로 자세를 만들어 Odometry 에 넣는다 → 첫 장면 자세 = 중력 수평, 장면 사이 회전 추측 = IMU.
@@ -216,9 +217,13 @@ struct Bridge {
     /// 기준 장면 점구름(연결부 번호, 0 = 없음)과 그 위치
     key: i32,
     key_pose: Tf,
-    /// 마지막으로 이은 위치, 장면당 움직임(등속 추측)
+    /// 마지막으로 이은 위치, 마지막 단계 움직임과 그 시간(초, 등속 추측은 시간에 비례)
     pose: Tf,
     vel: Tf,
+    vel_dt: f64,
+    /// 놓치기 직전 0.5 초 평균 움직임 · 그 장면 간격(깊이가 못 맞춘 단계의 추측: 흔들린 ICP 단계 속도보다 고름)
+    vel0: Tf,
+    vel0_dt: f64,
     /// 마지막 믿는 장면 시각, 마지막으로 이은 장면 시각
     t0: f64,
     t_last: f64,
@@ -227,13 +232,16 @@ struct Bridge {
     inl_min: f32,
     rot_min: f32,
     cplx_min: f32,
+    /// 깊이가 못 맞춘 단계를 등속 추측으로 넘긴 수 · 시간(초)
+    n_extrap: i32,
+    extrap: f64,
     /// 믿지 못하게 된 까닭
     why: String,
 }
 
 impl Default for Bridge {
     fn default() -> Self {
-        Bridge { on: false, ok: false, key: 0, key_pose: Tf::NULL, pose: Tf::NULL, vel: Tf::NULL, t0: -1.0, t_last: -1.0, steps: 0, keys: 0, inl_min: 1.0, rot_min: 1e9, cplx_min: 1.0, why: String::new() }
+        Bridge { on: false, ok: false, key: 0, key_pose: Tf::NULL, pose: Tf::NULL, vel: Tf::NULL, vel_dt: 1.0 / 30.0, vel0: Tf::NULL, vel0_dt: 1.0 / 30.0, t0: -1.0, t_last: -1.0, steps: 0, keys: 0, inl_min: 1.0, rot_min: 1e9, cplx_min: 1.0, n_extrap: 0, extrap: 0.0, why: String::new() }
     }
 }
 
@@ -287,6 +295,13 @@ struct Logic {
     h: *mut c_void,
     intermediate: bool,
     detection_rate: f32,
+    /// true: 놓치면 그 장면에서 바로 위치 추적을 다시 시작해 새 지도 조각을 엶(RTAB-Map Odom/ResetCountdown=1 과 같음, 깊이 다리 · 다시 잡기 없음).
+    /// false: 깊이 다리 · 다시 잡기(아래 값들). 연구실 트롤리 재생(카메라만, 15 Hz): true 는 새 지도 11–16 번에 출발점으로 돌아온 400 초에야
+    /// 한 번 다시 이어짐(그동안 지도가 끊김), false 는 새 지도 0 번(놓침 7 번 모두 깊이 다리로 같은 지도). 끝 지도 오차는 0.87–1.04 m 로 비슷
+    reset_now: bool,
+    /// 루프 클로저 · 조각 붙이기를 RTAB-Map 이 받은 대로 받음(그래프 최적화 오차 RGBD/OptimizeMaxError 로만 거름). false 면 아래 루프 문턱.
+    /// 연구실 트롤리 재생: 루프 문턱은 루프 17 개를 되돌렸고, 받은 대로 받아도 끝 지도 오차는 같음(1.07 → 1.04 m)
+    rtab_loops: bool,
     /// 놓친 뒤 이 시간(초) 동안은 같은 지도에서 다시 잡기만 시도(맡아 둔 지도에서도 이만큼 기다린 뒤 새 지도)
     reloc_wait: f64,
     /// 맡은 지도를 루프 하나로 믿는 지도에 붙이는 것은 마지막 믿는 장면에서 이 시간(초) 안에 새 지도를 연 것만(오래 놓치면 그동안 돈 각도를 몰라 임시 위치가 틀림)
@@ -374,6 +389,9 @@ struct Logic {
     /// 정보 행렬 고윳값이 br_weak_rot(회전, m²) · br_weak_t(이동, 합 1 비율)보다 작은 축은 추측에 묶음. 추측 = 회전 등속 · 이동은 등속 × br_tv(0 = 멈춤:
     /// 놓치기 직전 흔들린 장면의 이동 속도가 틀려 등속이면 1.1 초 다리 이동 오차 0.64 m, 멈춤이면 0.26 m)
     br_max: f64,
+    /// 다리 기준이 되는 마지막 위치 장면이 이보다 오래되면(초) 다리를 열지 않음. 실시간 재생 · 바쁜 보드에서 장면이 0.5 초 넘게 밀린 뒤 놓치면
+    /// 다리 없이 바로 새 지도를 열었음(트롤리 재생 장면 5710)
+    br_age: f64,
     br_inl: f32,
     br_rot: f32,
     /// 트롤리 복도(한 방향 벽뿐)에서 복잡도 0.007–0.010 인 다리는 이동을 0.57 m 틀림, 0.047 은 0.27 m, 실시간 방 0.30–0.73
@@ -381,6 +399,12 @@ struct Logic {
     br_weak_rot: f64,
     br_weak_t: f64,
     br_tv: f64,
+    /// 깊이가 못 맞춘 단계(ICP 실패 · 맞은 비율 · 구조 · 속도 문턱: 맨 벽 · 빈 복도)는 등속 추측으로 넘기고 다리를 이어 감(br_max 초 안이면 새 지도를 열지 않음).
+    /// 그렇게 넘긴 시간만큼 이어 붙인 자리의 불확실성을 br_ex_m(m/초) · br_ex_deg(°/초) 더 키워 루프 클로저가 고칠 수 있게 함.
+    /// 트롤리 재생(카메라만): 맨 벽 앞에서 40°/s 로 돌며 놓친 1.5 초 다리가 0.9 초까지 정답 회전과 5° 안으로 따라가다 한 장면 ICP 가 벽을 따라
+    /// 0.42 m 미끄러져 다리 전체를 버리고 새 지도를 열었고, 그 지도는 230 초 뒤에야 처음 다시 본 자리에서 이어질 수 있었음
+    br_ex_m: f64,
+    br_ex_deg: f64,
     optical: Tf,
     // 아래는 리셋 때 처음으로
     refs: VecDeque<Ref>,
@@ -472,6 +496,8 @@ impl Logic {
             h,
             intermediate,
             detection_rate,
+            reset_now: false,
+            rtab_loops: true,
             reloc_wait: 1.0,
             gap_join: 2.0,
             gap_agree: 3.0,
@@ -515,12 +541,15 @@ impl Logic {
             unc_n: 3,
             unc_low: VecDeque::new(),
             br_max: 3.0,
+            br_age: 1.0,
             br_inl: 0.3,
             br_rot: 0.02,
             br_cplx: 0.03,
             br_weak_rot: 0.02,
             br_weak_t: 0.1,
             br_tv: 0.0,
+            br_ex_m: 0.5,
+            br_ex_deg: 30.0,
             // OpenCV 카메라 축 → 몸체 축(CameraModel::opticalRotation)
             optical: Tf([0.0, 0.0, 1.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0]),
             refs: VecDeque::new(),
@@ -728,13 +757,19 @@ impl Logic {
         self.br.key_pose = self.good_pose;
         self.br.pose = self.good_pose;
         self.br.vel = if self.good_vel.is_null() { Tf::ID } else { self.good_vel };
+        // good_vel = 최근 장면 사이 평균 움직임: 그 장면 간격(장면이 밀려 건너뛰면 30 장/초보다 김)
+        if self.good_hist.len() >= 3 {
+            self.br.vel_dt = (self.good_hist.back().unwrap().0 - self.good_hist.front().unwrap().0) / (self.good_hist.len() - 1) as f64;
+        }
+        self.br.vel0 = self.br.vel;
+        self.br.vel0_dt = self.br.vel_dt;
         self.br.t0 = self.good_t;
         self.br.t_last = self.good_t;
         self.br_reset = false;
         self.n_br += 1;
     }
 
-    /// 놓친 장면 하나를 깊이로 잇기: 기준 장면 → 지금 장면 ICP(추측 = 등속). 믿지 못할 단계가 나오면 ok = false(그 뒤로는 계산 안 함)
+    /// 놓친 장면 하나를 깊이로 잇기: 기준 장면 → 지금 장면 ICP(추측 = 시간에 비례한 등속). 깊이가 못 맞춘 단계는 추측 위치로 넘기고, br_max 초를 넘으면 ok = false
     fn bridge_step(&mut self, t: f64) {
         if !self.br.on || !self.br.ok {
             return;
@@ -749,10 +784,13 @@ impl Logic {
         let cur = unsafe { rs_scan(self.h, 0) };
         let pts = self.scan_points(cur);
         let ms_scan = c.elapsed().as_secs_f64() * 1e3;
-        // 추측: 회전은 등속, 이동은 등속 × br_tv(0 = 멈춤)
+        // 추측: 회전은 등속, 이동은 등속 × br_tv(0 = 멈춤). 마지막 단계 움직임을 지난 시간에 비례해 늘림(장면이 밀려 건너뛴 만큼)
+        let k = (t - self.br.t_last) / self.br.vel_dt.max(1e-3);
         let v = self.br.vel;
-        let m = Tf::from_rt(&v.rm(), &(v.tv() * self.br_tv));
-        let g = self.br.key_pose.inv() * self.br.pose * m;
+        let w = Rotation3::from_matrix_unchecked(v.rm()).scaled_axis() * k;
+        let m = Tf::from_rt(&if w.norm() > 1e-9 { Rotation3::new(w).into_inner() } else { Matrix3::identity() }, &(v.tv() * k * self.br_tv));
+        let cur_g = self.br.pose * m;
+        let g = self.br.key_pose.inv() * cur_g;
         let (mut tr_opt, inl, cplx, mut msg) = self.icp(self.br.key, cur, &g);
         let ms_icp = c.elapsed().as_secs_f64() * 1e3 - ms_scan;
         let info = icp_info(&pts);
@@ -786,6 +824,7 @@ impl Logic {
             }
         }
         let mut kept = false;
+        let (old_key, old_key_pose, old_vel, old_vel_dt, old_t_last) = (self.br.key, self.br.key_pose, self.br.vel, self.br.vel_dt, self.br.t_last);
         match tr_opt {
             None => {
                 self.br.ok = false;
@@ -797,7 +836,8 @@ impl Logic {
                 let step = b.pose.inv() * p;
                 let dt = (t - b.t_last).max(1.0 / 15.0);
                 b.t_last = t;
-                b.vel = step; // 장면 간격이 고르다고 봄
+                b.vel = step;
+                b.vel_dt = t - old_t_last;
                 b.pose = p;
                 b.steps += 1;
                 b.inl_min = b.inl_min.min(inl);
@@ -818,7 +858,6 @@ impl Logic {
                 }
                 // 겹침이 줄거나 많이 돌았으면 지금 장면을 기준으로
                 if inl < 0.7 || tr.rot_deg() > 15.0 {
-                    unsafe { rs_scan_free(self.h, b.key) };
                     b.key = cur;
                     b.key_pose = p;
                     b.keys += 1;
@@ -826,7 +865,34 @@ impl Logic {
                 }
             }
         }
-        if !kept {
+        // 깊이가 못 맞춘 단계는 추측 위치로 넘김(기준 장면 · 속도는 그대로, 이번 장면 점구름은 버림).
+        // 추측 = 놓치기 직전 평균 움직임의 위 축(위치 추적 좌표 z) 회전만 지난 시간에 비례해, 이동은 멈춤.
+        // 마지막 ICP 단계 속도는 맨 벽 앞에서 흔들려(트롤리 재생: 35°/s 로 돌 때 74°/s · 옆으로 기욺) 1 초 넘기면 50° 넘게 더 돌았음
+        if !self.br.ok {
+            let k0 = (t - old_t_last) / self.br.vel0_dt.max(1e-3);
+            let w0 = if self.br.vel0.is_null() { Vector3::zeros() } else { Rotation3::from_matrix_unchecked(self.br.vel0.rm()).scaled_axis() };
+            let rb = self.br.pose.rot().inv();
+            let up = Vector3::new(rb.r(0, 2), rb.r(1, 2), rb.r(2, 2));
+            let wy = up * w0.dot(&up) * k0;
+            let rx = if wy.norm() > 1e-9 { Rotation3::new(wy).into_inner() } else { Matrix3::identity() };
+            let cur_x = self.br.pose * Tf::from_rt(&rx, &Vector3::zeros());
+            let b = &mut self.br;
+            b.ok = true;
+            b.n_extrap += 1;
+            b.extrap += t - old_t_last;
+            if kept {
+                b.key = old_key;
+                b.key_pose = old_key_pose;
+                kept = false;
+            }
+            b.pose = cur_x;
+            b.vel = old_vel;
+            b.vel_dt = old_vel_dt;
+            b.t_last = t;
+        }
+        if kept {
+            unsafe { rs_scan_free(self.h, old_key) };
+        } else {
             unsafe { rs_scan_free(self.h, cur) };
         }
         let ms = c.elapsed().as_secs_f64() * 1e3;
@@ -931,7 +997,7 @@ impl Logic {
                 self.lost_gap = gap;
             }
             // 깊이 다리 시작: 마지막으로 위치가 나온 장면(0.5 초 안)을 기준으로
-            if !self.br.on && self.has_good_depth && t - self.good_t < 0.5 {
+            if !self.reset_now && !self.br.on && self.has_good_depth && t - self.good_t < self.br_age {
                 self.bridge_start();
             }
             if fast_reset && self.br.on {
@@ -940,7 +1006,7 @@ impl Logic {
             self.bridge_step(t);
             // 기준 장면을 최근 것부터 한 장면에 둘씩 돌아가며 맞춰 봄(지금 사진에서 특징을 새로 뽑음)
             let mut k = 0;
-            while self.anchored && k < 2 && k < self.refs.len() {
+            while !self.reset_now && self.anchored && k < 2 && k < self.refs.len() {
                 k += 1;
                 let i = self.refs.len() - 1 - (self.ref_next % self.refs.len());
                 self.ref_next += 1;
@@ -973,7 +1039,7 @@ impl Logic {
                 break;
             }
             // 기다려도 못 잡으면(빈틈 뒤면 바로) 마지막 위치에서 다시 시작 → 새 지도(이전 지도와 이어질 때까지 맡아 둠)
-            if !relocalized && !restarted && (self.lost_gap || t - self.lost_since > self.reloc_wait) {
+            if !relocalized && !restarted && (self.reset_now || self.lost_gap || t - self.lost_since > self.reloc_wait) {
                 if self.anchored && self.good_t1 - self.good_t0 < 3.0 {
                     // 믿는 지도가 3 초 몫도 안 되면 붙들 것이 없다: 처음부터 다시
                     self.restart = true;
@@ -984,6 +1050,16 @@ impl Logic {
                     self.br_reset = true;
                 } else {
                     let p = if self.br.on { self.br.pose } else { self.restart_pose() };
+                    if !self.reset_now {
+                        eprintln!(
+                            "slam: 장면 {} 깊이 다리 없이 다시 시작(다리 {}, 입력 빈틈 {}, 마지막 위치 {:.2} 초 전, 놓친 지 {:.2} 초)",
+                            self.n,
+                            if !self.br.on { "안 열림" } else { "못 믿음" },
+                            self.lost_gap,
+                            t - self.good_t,
+                            t - self.lost_since
+                        );
+                    }
                     self.restart_odom(&p);
                 }
                 self.lost_since = -1.0;
@@ -1001,7 +1077,9 @@ impl Logic {
                     unsafe { rs_odom_accept(h) };
                     // 이은 구간의 불확실성: 놓친 시간에 비례(1 초에 30 cm · 3°, 트롤리 재생에서 1.1 초 다리 오차 0.3–0.6 m · 4–6°)
                     let gap_s = t - self.br.t0;
-                    let (sl, sa) = (0.1 + 0.3 * gap_s, (1.0 + 3.0 * gap_s).to_radians());
+                    // 등속 추측으로 넘긴 시간만큼 더(br_ex_m · br_ex_deg)
+                    let ex = self.br.extrap;
+                    let (sl, sa) = (0.1 + 0.3 * gap_s + self.br_ex_m * ex, (1.0 + 3.0 * gap_s + self.br_ex_deg * ex).to_radians());
                     let mut cov = [0.0; 36];
                     for i in 0..6 {
                         cov[i * 7] = if i < 3 { sl * sl } else { sa * sa };
@@ -1016,9 +1094,11 @@ impl Logic {
                     let b = &self.br;
                     let d = if self.good_pose.is_null() { Tf::NULL } else { self.good_pose.inv() * b.pose };
                     eprintln!(
-                        "slam: 장면 {} 깊이로 이어 같은 지도에서 다시 시작(놓침 {gap_s:.1} 초, ICP {} 단계 · 기준 장면 {} 번 바꿈, 맞은 비율 최소 {:.2}, 방향 정보 최소 {:.4}, 복잡도 최소 {:.3}, 놓친 동안 {:.2} m · {:.1}°)",
+                        "slam: 장면 {} 깊이로 이어 같은 지도에서 다시 시작(놓침 {gap_s:.1} 초, ICP {} 단계(등속 추측 {} 단계 {:.1} 초) · 기준 장면 {} 번 바꿈, 맞은 비율 최소 {:.2}, 방향 정보 최소 {:.4}, 복잡도 최소 {:.3}, 놓친 동안 {:.2} m · {:.1}°)",
                         self.n,
                         b.steps,
+                        b.n_extrap,
+                        b.extrap,
                         b.keys,
                         b.inl_min,
                         b.rot_min,
@@ -1278,7 +1358,7 @@ impl Logic {
                 }
                 let loose_ok = n_loose >= self.jl_n || n_flat >= self.jv_n || n_geo >= self.geo_n;
                 let consensus = n_hi >= self.join_n || (n_agree >= self.join_n_lo && (same || self.held_gap <= self.gap_agree));
-                let ok = loose_ok || (!need_geo || geo)
+                let ok = self.rtab_loops || loose_ok || (!need_geo || geo)
                     && if same {
                         (dm <= 0.3 + 0.05 * path + em && dd <= 10.0 + 0.5 * path + ed) || consensus || (geo && vcx > self.geo_cx)
                     } else if join {
