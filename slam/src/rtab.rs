@@ -336,6 +336,11 @@ struct Logic {
     jv_inl_same: f32,
     jv_cx_same: f32,
     jv_n: i32,
+    /// 같은 조각 안 루프 · 근처 링크가 깊이 확인을 지나고(geo) 맞은 점 geo_agree_inl 넘는 것이 연이어 geo_n 개(join_m · join_deg 안) 같은 옮김이면
+    /// 옮김이 커도 받음(보드 실시간: 위를 보다 놓친 뒤 1.4 초 전 장면에 맞은 점 50 으로 45° 틀리게 다시 잡고, 깊이 확인 1–2 cm 로 맞은
+    /// 근처 링크 3 개가 0.83–0.89 m · 47° 로 같은 옮김을 말했으나 맞은 점이 적어 모두 되돌려 지도가 두 겹)
+    geo_agree_inl: f32,
+    geo_n: i32,
     jv_m: f64,
     jv_deg: f64,
     /// 깊이 다리 한 단계가 이 속도(m/s · °/s)를 넘게 옮기면 잘못 맞춘 것으로 보고 잇지 않음
@@ -427,6 +432,8 @@ struct Logic {
     loose: VecDeque<JoinHyp>,
     /// 맡은 조각 붙이기 가설 중 깊이로 확인할 수 없는 것(jv_cx)
     flat: VecDeque<JoinHyp>,
+    /// 같은 조각 안 깊이 확인을 지난 루프 · 근처 링크(geo_n)
+    geos: VecDeque<JoinHyp>,
     /// 깊이 다리 뒤 첫 노드 id → 다리 불확실성(m, °): 루프 문턱이 그만큼 더 받아 줌
     br_nodes: BTreeMap<i32, (f64, f64)>,
     /// 지도 노드 id → 깊이 점구름(연결부 번호): 루프를 깊이로 확인
@@ -483,6 +490,8 @@ impl Logic {
             jv_inl_same: 40.0,
             jv_cx_same: 0.3,
             jv_n: 6,
+            geo_agree_inl: 50.0,
+            geo_n: 3,
             jv_m: 0.05,
             jv_deg: 2.0,
             br_v: 1.5,
@@ -547,6 +556,7 @@ impl Logic {
             hyps: VecDeque::new(),
             loose: VecDeque::new(),
             flat: VecDeque::new(),
+            geos: VecDeque::new(),
             br_nodes: BTreeMap::new(),
             node_scans: BTreeMap::new(),
             br_sig: (0.0, 0.0),
@@ -1241,7 +1251,22 @@ impl Logic {
                         n_flat += 1;
                     }
                 }
-                let loose_ok = n_loose >= self.jl_n || n_flat >= self.jv_n;
+                let mut n_geo = 0;
+                if same && geo && inl >= self.geo_agree_inl {
+                    while self.geos.front().is_some_and(|x| t - x.t > self.join_win) {
+                        self.geos.pop_front();
+                    }
+                    let (x, w) = (c1m * c0.inv(), c0 * pose);
+                    self.geos.push_back(JoinHyp { t, same, x, inl });
+                    for it in self.geos.iter().rev() {
+                        let dx = (it.x * w).inv() * (x * w);
+                        if dx.norm() > self.join_m || dx.rot_deg() > self.join_deg {
+                            break;
+                        }
+                        n_geo += 1;
+                    }
+                }
+                let loose_ok = n_loose >= self.jl_n || n_flat >= self.jv_n || n_geo >= self.geo_n;
                 let consensus = n_hi >= self.join_n || (n_agree >= self.join_n_lo && (same || self.held_gap <= self.gap_agree));
                 let ok = loose_ok || (!need_geo || geo)
                     && if same {
@@ -1251,6 +1276,9 @@ impl Logic {
                     } else {
                         !self.anchored
                     };
+                if n_geo >= self.geo_n {
+                    self.geos.clear();
+                }
                 if consensus {
                     self.hyps.clear();
                     self.loose.clear();
@@ -1281,7 +1309,7 @@ impl Logic {
                         0.0
                     },
                     if nb > 0 { format!(", 깊이 다리 {nb} 번(+{em:.2} m · {ed:.0}°)") } else { String::new() },
-                    if hyp { format!(", 같은 옮김 연이어 {n_agree} 개 · 느슨히 맞은 {n_loose} 개 · 깊이 확인 못 할 장면 {n_flat} 개{}", if consensus { "(여럿이 같은 옮김 → 받음)" } else { "" }) } else { String::new() },
+                    if hyp { format!(", 같은 옮김 연이어 {n_agree} 개 · 느슨히 맞은 {n_loose} 개 · 깊이 확인 못 할 장면 {n_flat} 개 · 깊이로 맞은 {n_geo} 개{}", if consensus { "(여럿이 같은 옮김 → 받음)" } else { "" }) } else { String::new() },
                     if vm >= 0.0 { format!(", 깊이 확인 {vm:.2} m · {vd:.1}° · 맞은 비율 {vinl:.2} · 복잡도 {vcx:.3}{}{}", if geo { "" } else { "(어긋남)" }, if why.is_empty() { String::new() } else { format!("({why})") }) } else { format!(", 깊이 확인 못 함({why})") },
                     if ok { "받음" } else { "되돌림" }
                 );
