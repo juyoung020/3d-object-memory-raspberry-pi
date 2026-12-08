@@ -147,7 +147,7 @@
 <button id="b_level" title="Level: hold the camera level, then press to turn the map so the current camera pose is horizontal" aria-label="Level the map"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 12h18"/><circle cx="12" cy="12" r="3"/></svg>Level</button>
 <div id="cam"><div class="hd">Camera</div><img id="cam_img" alt="live camera"></div>
 <div id="card"></div>
-<div id="tools"><button id="b_top" title="Floor plan: straight down, turned to the room walls (T)">Plan</button><button id="b_fit" title="3D orbit view; press again to follow the handheld camera (F)">3D</button><button id="b_demo" title="Slow auto-rotate (R)">Demo</button><button id="b_q" title="Rendering quality">High</button><button id="b_theme" title="Dark / light page">Light</button><button id="b_panel" title="Settings (G)">Settings</button></div>
+<div id="tools"><button id="b_top" title="Floor plan: straight down, turned to the room walls (T)">Plan</button><button id="b_fit" title="3D orbit view; press again to follow the handheld camera (F)">3D Follow</button><button id="b_demo" title="Slow auto-rotate (R)">Demo</button><button id="b_q" title="Rendering quality">High</button><button id="b_theme" title="Dark / light page">Light</button><button id="b_panel" title="Settings (G)">Settings</button></div>
 <div id="panel">
   <div id="status">waiting for view.json …</div>
   <div id="hud" class="mono"></div>
@@ -186,7 +186,7 @@
     <div id="jpanel"></div>
     <label class="row"><input type="checkbox" id="j_stream" checked> Use the joint stream when it has an order</label>
     <label class="row"><input type="checkbox" id="c_follow"> Follow the robot (close-up)</label>
-    <label class="row" title="viewer camera flies behind the handheld camera and looks where it looks"><input type="checkbox" id="c_chase"> Follow the handheld camera (behind)</label>
+    <label class="row" title="viewer camera flies behind the handheld camera and looks where it looks"><input type="checkbox" id="c_chase" checked> Follow the handheld camera (behind)</label>
     <label class="row"><input type="checkbox" id="c_eetrace" checked> Gripper path</label>
     <button id="j_home">Home pose</button> <button id="j_clear">Clear path</button>
     <div class="legend">Wheels roll with the base motion. Sliders pose the arm; a robot that publishes joints overrides them.</div>
@@ -2544,6 +2544,7 @@ function stepChase(dt) {
   const R = view.cam.R, p = view.cam.pos, f = new THREE.Vector3(R[0][2], R[1][2], 0);
   if (f.lengthSq() < 1e-6) return false;
   f.normalize();
+  autoFit = false;   // following the camera (on by default): the startup auto-fit would fight the glide
   const tgt = new THREE.Vector3(p[0] + f.x * 2.0, p[1] + f.y * 2.0, 1.5);   // between the map and the graph layers (objects 3 m, floor 5 m)
   const pos = new THREE.Vector3(p[0] - f.x * 9, p[1] - f.y * 9, 9);   // far behind and above the graph layers: the room, the camera and the whole graph in view
   const k = 1 - Math.exp(-dt / CHASE_TAU);
