@@ -14,7 +14,7 @@ use crate::backend::SlamBackend;
 use crate::io::{FrameSource, Prep, TumSource};
 use crate::stream::{GRAVITY, GraphNode, HELD, LOST, MAP_CORRECTED, NEW_MAP, OutFrame, UNCERTAIN};
 use crate::{Features, Frame};
-use nalgebra::{Matrix3, Matrix6, Rotation3, SymmetricEigen, Vector3, Vector6};
+use nalgebra::{Matrix3, Matrix6, Rotation3, SymmetricEigen, Unit, UnitQuaternion, Vector3, Vector6};
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::{CString, c_char, c_int, c_void};
 use std::time::Instant;
@@ -68,6 +68,7 @@ unsafe extern "C" {
     fn rs_set_imu(h: *mut c_void, r_ci: *const f64);
     fn rs_imu(h: *mut c_void, t: f64, gx: f64, gy: f64, gz: f64, ax: f64, ay: f64, az: f64) -> c_int;
     fn rs_imu_body(h: *mut c_void, t: *mut f64);
+    fn rs_gravity(h: *mut c_void, q: *const f64);
     fn rs_tf_mul(a: *const f64, b: *const f64, o: *mut f64);
     fn rs_tf_inv(a: *const f64, o: *mut f64);
     fn rs_tf_interp(a: *const f64, t: f32, b: *const f64, o: *mut f64);
@@ -154,6 +155,54 @@ impl std::ops::Mul for Tf {
 }
 
 /// 3×3 대칭 행렬 고윳값(오름차순)과 그 고유벡터(열)
+/// 깊이 점구름(몸체 축, 점마다 x y z nx ny nz)에서 가장 큰 수평면의 위쪽 법선. up = 지금 자세가 보는 위(몸체 축).
+/// 후보 = 법선이 up 과 25° 안이고 카메라보다 0.25 m 넘게 아래인 점(바닥 · 책상 윗면), 3 점 RANSAC(3 cm, 80 번) 뒤 맞은 점 PCA.
+/// 맞은 점 80 개 · 후보의 40 % 넘고 up 과 20° 안일 때만
+fn level_plane(pts: &[f32], up: &Vector3<f64>) -> Option<Vector3<f64>> {
+    let cos25 = 25f64.to_radians().cos();
+    let mut c: Vec<Vector3<f64>> = Vec::new();
+    for p in pts.chunks_exact(6) {
+        let (x, n) = (Vector3::new(p[0] as f64, p[1] as f64, p[2] as f64), Vector3::new(p[3] as f64, p[4] as f64, p[5] as f64));
+        if n.iter().all(|v| v.is_finite()) && n.dot(up).abs() > cos25 && x.dot(up) < -0.25 {
+            c.push(x);
+        }
+    }
+    if c.len() < 80 {
+        return None;
+    }
+    let mut seed: u64 = 0x9e37_79b9_7f4a_7c15 ^ c.len() as u64;
+    let mut rnd = |m: usize| {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((seed >> 33) as usize) % m
+    };
+    let (mut best, mut best_n) = (0usize, Vector3::zeros());
+    let mut best_d = 0.0;
+    for _ in 0..80 {
+        let (a, b, d) = (c[rnd(c.len())], c[rnd(c.len())], c[rnd(c.len())]);
+        let Some(n) = (b - a).cross(&(d - a)).try_normalize(1e-9) else { continue };
+        if n.dot(up).abs() < cos25 {
+            continue;
+        }
+        let k = c.iter().filter(|x| (n.dot(x) - n.dot(&a)).abs() < 0.03).count();
+        if k > best {
+            (best, best_n, best_d) = (k, n, n.dot(&a));
+        }
+    }
+    if best < 80 || (best as f64) < 0.4 * c.len() as f64 {
+        return None;
+    }
+    let inl: Vec<&Vector3<f64>> = c.iter().filter(|x| (best_n.dot(x) - best_d).abs() < 0.03).collect();
+    let m = inl.iter().fold(Vector3::zeros(), |s, x| s + **x) / inl.len() as f64;
+    let cov = inl.iter().fold(Matrix3::zeros(), |s, x| s + (**x - m) * (**x - m).transpose());
+    let e = SymmetricEigen::new(cov);
+    let i = (0..3).min_by(|&a, &b| e.eigenvalues[a].total_cmp(&e.eigenvalues[b])).unwrap();
+    let mut n: Vector3<f64> = e.eigenvectors.column(i).into_owned();
+    if n.dot(up) < 0.0 {
+        n = -n;
+    }
+    (n.angle(up) < 20f64.to_radians()).then_some(n)
+}
+
 fn sym_eig(m: &Matrix3<f64>) -> ([f64; 3], [Vector3<f64>; 3]) {
     let e = SymmetricEigen::new(*m);
     let mut idx = [0usize, 1, 2];
@@ -299,6 +348,18 @@ struct Logic {
     /// false: 깊이 다리 · 다시 잡기(아래 값들). 연구실 트롤리 재생(카메라만, 15 Hz): true 는 새 지도 11–16 번에 출발점으로 돌아온 400 초에야
     /// 한 번 다시 이어짐(그동안 지도가 끊김), false 는 새 지도 0 번(놓침 7 번 모두 깊이 다리로 같은 지도). 끝 지도 오차는 0.87–1.04 m 로 비슷
     reset_now: bool,
+    /// IMU 없이(카메라만) 지도에 넘기는 위치를 바닥 · 책상 같은 가장 큰 수평면으로 수평 맞춤: 지도 노드마다 깊이 점구름에서 수평면 법선(= 위)을 재
+    /// 지금 자세의 위와 어긋난 만큼 lvl_gain(한 번에 lvl_max_deg° 까지, 첫 측정은 다)씩 카메라 위치를 중심으로 돌리고, 같은 위를 노드의 중력 링크로
+    /// 붙여 루프 클로저 최적화(GTSAM attitude)가 지난 노드 기울기도 고치게 함. 연구실 트롤리 재생(카메라만): 수평 맞춤 없이는 두 번째 방에서
+    /// 카메라 높이가 0.9 m → 1.5–3.7 m 로 올라감(지도가 20° 넘게 기욺, 앞뒤 기울기 표류가 쌓이고 루프는 돌아와야 고침)
+    level_on: bool,
+    lvl_gain: f64,
+    lvl_max_deg: f64,
+    /// 위치 추적 좌표 → 수평 맞춘 좌표(지도에 넘기는 위치 = level × 위치 추적 위치), 잰 수 · 어긋남 최대(°) · 고친 합(°)
+    level: Tf,
+    n_level: i64,
+    lvl_err_max: f64,
+    lvl_fix_sum: f64,
     /// 루프 클로저 · 조각 붙이기를 RTAB-Map 이 받은 대로 받음(그래프 최적화 오차 RGBD/OptimizeMaxError 로만 거름). false 면 아래 루프 문턱.
     /// 연구실 트롤리 재생: 루프 문턱은 루프 17 개를 되돌렸고, 받은 대로 받아도 끝 지도 오차는 같음(1.07 → 1.04 m)
     rtab_loops: bool,
@@ -497,6 +558,13 @@ impl Logic {
             intermediate,
             detection_rate,
             reset_now: false,
+            level_on: true,
+            lvl_gain: 0.3,
+            lvl_max_deg: 2.0,
+            level: Tf::ID,
+            n_level: 0,
+            lvl_err_max: 0.0,
+            lvl_fix_sum: 0.0,
             rtab_loops: true,
             reloc_wait: 1.0,
             gap_join: 2.0,
@@ -730,6 +798,9 @@ impl Logic {
         if c.norm() > 0.01 || c.rot_deg() > 0.5 {
             eprintln!("slam: 지도 보정 {:.2} m · {:.1}° 를 넣어 지도 좌표에서 다시 시작", c.norm(), c.rot_deg());
         }
+        // 수평 맞춤 level 도 넣어 지도 좌표에서 시작하고 level 은 단위로(새 위치 추적 좌표 = 지도 좌표)
+        let c = c * self.level;
+        self.level = Tf::ID;
         self.odom_reset(&(c * *p));
         // 위치 추적 좌표가 C 만큼 바뀜: 그 좌표로 적어 둔 기준 장면 · IMU 방향도 옮김
         for r in self.refs.iter_mut() {
@@ -1149,6 +1220,9 @@ impl Logic {
             self.good_t = t;
         }
         out.odom_ms = c1.elapsed().as_secs_f64() * 1e3;
+        // 여기부터 지도 쪽은 수평 맞춘 위치(위치 추적 · 깊이 다리 · 다시 잡기는 위치 추적 좌표 pose_raw)
+        let pose_raw = pose;
+        let mut pose = if pose.is_null() { pose } else { self.level * pose };
 
         // 새 지도는 위치 추적이 실제로 다시 시작한 장면(위치가 채워져 옴)에서만 연다
         let mut new_map = false;
@@ -1191,6 +1265,38 @@ impl Logic {
         let mut looped = false;
         if process {
             let c2 = Instant::now();
+            // 지도 노드: 깊이 점구름의 가장 큰 수평면으로 수평 맞춤 + 중력 링크(IMU 가 없을 때)
+            let mut node_scan = None;
+            if node && !pose.is_null() && !self.imu_on && self.level_on {
+                let sc = unsafe { rs_scan(h, 0) };
+                node_scan = Some(sc);
+                let z = Vector3::z();
+                let r = pose.rm();
+                if let Some(n) = level_plane(&self.scan_points(sc), &(r.transpose() * z)) {
+                    let a = r * n; // 잰 위 방향(수평 맞춘 좌표)
+                    let err = a.angle(&z);
+                    let first = self.n_level == 0;
+                    let ang = if first { err } else { (err * self.lvl_gain).min(self.lvl_max_deg.to_radians()) };
+                    if let Some(axis) = Unit::try_new(a.cross(&z), 1e-9) {
+                        let q = Rotation3::from_axis_angle(&axis, ang).into_inner();
+                        let p = pose.tv();
+                        let qt = Tf::from_rt(&q, &(p - q * p)); // 지금 카메라 위치를 중심으로 돌림
+                        self.level = qt * self.level;
+                        pose = qt * pose;
+                    }
+                    if self.n_level < 3 || err.to_degrees() > 5.0 && self.n_level % 20 == 0 {
+                        eprintln!("slam: 수평 맞춤 {}: 수평면과 {:.1}° 어긋남 → {:.1}° 돌림", self.n_level + 1, err.to_degrees(), ang.to_degrees());
+                    }
+                    self.n_level += 1;
+                    self.lvl_err_max = self.lvl_err_max.max(err.to_degrees());
+                    self.lvl_fix_sum += ang.to_degrees();
+                    // 중력 링크: 몸체 → 세계 회전 중 위 방향만 의미 있음(R^T z = n)
+                    let g = Rotation3::rotation_between(&n, &z).unwrap_or_else(Rotation3::identity);
+                    let uq = UnitQuaternion::from_rotation_matrix(&g);
+                    let q = [uq.i, uq.j, uq.k, uq.w];
+                    unsafe { rs_gravity(h, q.as_ptr()) };
+                }
+            }
             // 루프 문턱(아래)에서 되돌릴 수 있게 지도 갱신 전 그래프 · 지도 보정을 적어 둠
             unsafe { rs_snapshot(h) };
             let lp0 = self.poses();
@@ -1209,7 +1315,7 @@ impl Logic {
             // 남은 지도 노드(가만히 있어 새 노드가 앞 노드에 합쳐졌으면 앞 노드, 점구름도 그 노드 것을 그대로 둠)
             let kept = unsafe { rs_working_id(h) };
             if node && cur > 0 && kept == cur {
-                let sc = unsafe { rs_scan(h, 0) };
+                let sc = node_scan.take().unwrap_or_else(|| unsafe { rs_scan(h, 0) });
                 if let Some(old) = self.node_scans.insert(cur, sc) {
                     unsafe { rs_scan_free(h, old) };
                 }
@@ -1217,6 +1323,9 @@ impl Logic {
                     self.br_nodes.insert(cur, self.br_sig);
                     self.br_sig_pending = false;
                 }
+            }
+            if let Some(sc) = node_scan {
+                unsafe { rs_scan_free(h, sc) };
             }
             out.slam_ms = c2.elapsed().as_secs_f64() * 1e3;
             let loop_id = unsafe { rs_loop_id(h) };
@@ -1429,18 +1538,18 @@ impl Logic {
             }
         }
         // 기준 장면: 믿는 위치의 장면을 0.4 초마다 하나씩, 최근 6 개
-        if self.anchored && !pose.is_null() && !new_map {
+        if self.anchored && !pose_raw.is_null() && !new_map {
             if self.good_t0 < 0.0 {
                 self.good_t0 = t;
             }
             if self.imu_on && self.n_imu > 0 {
-                self.imu_off = pose.rot() * self.imu_body().inv();
+                self.imu_off = pose_raw.rot() * self.imu_body().inv();
             }
             self.good_t1 = t;
             if self.refs.back().is_none_or(|r| t - r.t >= 0.4) {
                 self.ref_key += 1;
                 unsafe { rs_ref_add(h, self.ref_key) };
-                self.refs.push_back(Ref { key: self.ref_key, pose, t });
+                self.refs.push_back(Ref { key: self.ref_key, pose: pose_raw, t });
                 if self.refs.len() > 6 {
                     let r = self.refs.pop_front().unwrap();
                     unsafe { rs_ref_drop(h, r.key) };
@@ -1577,6 +1686,9 @@ impl Drop for Logic {
             self.br_cpu / k,
             self.br_cpu_max
         );
+        if self.n_level > 0 {
+            eprintln!("slam: 수평 맞춤 {} 노드(수평면 잰 노드), 어긋남 최대 {:.1}°, 돌린 합 {:.1}°", self.n_level, self.lvl_err_max, self.lvl_fix_sum);
+        }
         // SAFETY: 한 번만 놓음
         unsafe { rs_free(self.h) };
     }

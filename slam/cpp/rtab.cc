@@ -72,6 +72,9 @@ struct Shim {
     std::unique_ptr<IMUFilter> imu_filter;
     Transform imu_local;
     std::deque<std::pair<double, IMU>> imu_recent;
+    // 다음 지도 노드에 붙일 중력 방향(몸체 → 세계 회전, 위 방향만 의미): IMU 가 없을 때 깊이 수평면으로 잰 것
+    cv::Vec4d grav;
+    bool has_grav = false;
     bool failed = false;
 };
 
@@ -371,7 +374,11 @@ void rs_process(void* h, int has_pose, const double* pose, const double* cov, in
             auto best = std::min_element(s->imu_recent.begin(), s->imu_recent.end(),
                                          [&](const auto& a, const auto& b) { return std::abs(a.first - t) < std::abs(b.first - t); });
             if (std::abs(best->first - t) < 0.05) s->data.setIMU(best->second);
+        } else if (s->has_grav && node) {
+            // IMU 꼴로 붙이면 Memory 가 노드에 중력 링크(Link::kGravity)를 만들고 GTSAM 이 attitude 로 씀(Optimizer/GravitySigma)
+            s->data.setIMU(IMU(s->grav, cv::Mat::eye(3, 3, CV_64FC1) * 1e-3, cv::Vec3d(), cv::Mat(), cv::Vec3d(), cv::Mat(), Transform::getIdentity()));
         }
+        s->has_grav = false;
         cv::Mat c;
         if (cov) {
             c = cv::Mat(6, 6, CV_64FC1);
@@ -505,6 +512,13 @@ int rs_imu(void* h, double t, double gx, double gy, double gz, double ax, double
         std::fprintf(stderr, "rs_imu: %s\n", e.what());
         return 0;
     }
+}
+
+// 다음 지도 노드의 중력 방향(쿼터니언 x y z w, 몸체 → 세계): 깊이 수평면으로 잰 것
+void rs_gravity(void* h, const double* q) {
+    Shim* s = static_cast<Shim*>(h);
+    s->grav = cv::Vec4d(q[0], q[1], q[2], q[3]);
+    s->has_grav = true;
 }
 
 // IMU 상보 필터가 본 몸체 방향(필터 세계 좌표, 회전만)
