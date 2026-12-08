@@ -345,6 +345,9 @@ struct Logic {
     /// 0.06 m · 3.3–3.8° 로 geo_m · geo_deg 를 조금 넘어 모두 되돌려 위치가 흔들렸음(보드 실시간 rec1208c)
     geo_agree_m: f64,
     geo_agree_deg: f64,
+    /// 위 합의에 세는 ICP 맞은 비율 문턱: 평평한 시작 자리(모니터 앞, 복잡도 0.17)로 돌아와 맞은 점 79–92 루프 8 개가 0.45 m · 13–15° 고침을 말하고
+    /// 깊이 확인이 1–2 cm · 2.6–3.5° 로 맞았는데 두 점구름이 덜 겹쳐 맞은 비율 0.27 이라 8 초 동안 되돌려 지도가 두 겹(보드 실시간, IMU 없음)
+    geo_agree_vinl: f32,
     jv_m: f64,
     jv_deg: f64,
     /// 깊이 다리 한 단계가 이 속도(m/s · °/s)를 넘게 옮기면 잘못 맞춘 것으로 보고 잇지 않음
@@ -498,6 +501,7 @@ impl Logic {
             geo_n: 3,
             geo_agree_m: 0.1,
             geo_agree_deg: 5.0,
+            geo_agree_vinl: 0.25,
             jv_m: 0.05,
             jv_deg: 2.0,
             br_v: 1.5,
@@ -1258,7 +1262,7 @@ impl Logic {
                     }
                 }
                 let mut n_geo = 0;
-                if same && vm >= 0.0 && vm <= self.geo_agree_m && vd <= self.geo_agree_deg && vinl >= self.geo_inl && inl >= self.geo_agree_inl {
+                if same && vm >= 0.0 && vm <= self.geo_agree_m && vd <= self.geo_agree_deg && vinl >= self.geo_agree_vinl && inl >= self.geo_agree_inl {
                     while self.geos.front().is_some_and(|x| t - x.t > self.join_win) {
                         self.geos.pop_front();
                     }
