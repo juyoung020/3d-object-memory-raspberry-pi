@@ -837,8 +837,12 @@ async function subFetch(id, c) {
   c.busy = false;
 }
 // one batch of chunk changes: ids / vers / ns (arrays), poses (12 per chunk), gone ids
+// A reset of the same run (the stream reconnected: the server starts this page over and sends the whole list again) keeps the drawn chunks
+// and drops only those missing from the list; their points stay until the new copy arrives (the whole map used to vanish and come back
+// newest chunk first over a minute). A new run (new map) clears everything.
 function subApply(run, reset, ids, vers, ns, poses, gone, dir) {
-  if (reset || sub.run !== run) { for (const c of sub.map.values()) { gSub.remove(c.mesh); c.mesh.geometry.dispose(); } sub.map.clear(); sub.run = run; }
+  if (sub.run !== run) { for (const c of sub.map.values()) { gSub.remove(c.mesh); c.mesh.geometry.dispose(); } sub.map.clear(); sub.run = run; }
+  else if (reset) { const keep = new Set(ids); gone = [...(gone || []), ...[...sub.map.keys()].filter(id => !keep.has(id))]; }
   sub.dir = dir;
   for (const id of gone || []) { const c = sub.map.get(id); if (c) { gSub.remove(c.mesh); c.mesh.geometry.dispose(); sub.map.delete(id); } }
   for (let i = 0; i < ids.length; i++) {

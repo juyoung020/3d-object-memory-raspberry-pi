@@ -390,6 +390,9 @@ impl KfStore {
         if (self.count - 1) % self.stride != 0 {
             return None;
         }
+        // 기준 노드 0(위치 프로그램이 이 장면의 새 노드를 아직 지도 블록으로 보내지 않음)이면 바로 앞 보관 장면의 기준 노드(맡아 두지 않은 것)에 묶는다:
+        // 받은 위치 그대로 두면 루프 클로저 뒤에도 옛 위치에 남아, 그 장면으로 쌓은 점 지도 청크가 둘레 청크가 몇 m 옮겨 가도 제자리에 남았다
+        let anchor = if anchor == 0 { self.kfs.iter().rev().map(|k| k.anchor).find(|a| *a != 0 && !self.held.contains(a)).unwrap_or(0) } else { anchor };
         let (anchor, rel) = match self.nodes.get(&anchor) {
             Some(n) => (anchor, inv_mul(n, &(r, p))),
             None => (0, (r, p)),
@@ -570,6 +573,22 @@ mod tests {
         assert_eq!(st.held_counts(), (1, 0));
         let (_, p) = st.pose(&st.kfs()[1]);
         assert!((p[0] - 1.0).abs() < 1e-9 && (p[1] - 3.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn unknown_node_borrows_previous_anchor() {
+        let mut st = KfStore::new(100);
+        st.apply_graph(&[(1, rz(0.0), [0.0, 0.0, 0.0], false)]);
+        st.push(0.0, 1, rz(0.0), [1.0, 0.0, 0.0], 1.0, 1, 1, &[0, 0, 0], &crate::depth::Depth::M(vec![1.0]), None, false);
+        // 기준 노드 0(새 노드가 아직 안 옴) 장면은 앞 장면의 노드 1 에 묶여 노드 1 을 따라감
+        st.push(1.0, 0, rz(0.0), [2.0, 0.0, 0.0], 1.0, 1, 1, &[0, 0, 0], &crate::depth::Depth::M(vec![1.0]), None, false);
+        st.apply_graph(&[(1, rz(0.0), [0.0, 2.0, 0.0], false)]);
+        let (_, p) = st.pose(&st.kfs()[1]);
+        assert!((p[0] - 2.0).abs() < 1e-9 && (p[1] - 2.0).abs() < 1e-9);
+        // 앞에 노드를 아는 장면이 없으면 받은 위치 그대로
+        let mut st = KfStore::new(100);
+        st.push(0.0, 0, rz(0.0), [2.0, 0.0, 0.0], 1.0, 1, 1, &[0, 0, 0], &crate::depth::Depth::M(vec![1.0]), None, false);
+        assert_eq!(st.pose(&st.kfs()[0]).1, [2.0, 0.0, 0.0]);
     }
 
     #[test]

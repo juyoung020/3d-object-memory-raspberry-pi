@@ -285,8 +285,11 @@ impl Tsdf {
 
 struct Chunk {
     id: u32,
-    /// 닻 키프레임(청크에 처음 든 보관 장면 순번)과 그 장면 자세에서 본 청크 자세: 고친 위치가 오면 청크 자세 = 고친 위치 × rel. None = 아직 보관 장면 없음(자세 고정)
+    /// 닻 키프레임(청크에 처음 든 보관 장면 순번)과 그 장면 자세에서 본 청크 자세: 고친 위치가 오면 청크 자세 = 고친 위치 × rel.
+    /// 보관 장면이 하나도 들지 않은 청크(카메라를 세워 두면 보관이 2 초에 한 장뿐)는 바로 앞 보관 장면을 빌려 닻으로 삼는다(own = false):
+    /// 닻이 없으면 루프 클로저로 둘레 청크가 몇 m 옮겨 가도 그 청크만 옛 자리에 남았다. None = 보관 장면을 아직 하나도 받지 않음(자세 고정)
     seq: Option<u64>,
+    own: bool,
     rel: (M3, V3),
     r: M3,
     p: V3,
@@ -322,6 +325,8 @@ pub struct ChunkMap {
     next_id: u32,
     /// 넣은 보관 장면(다시 넣지 않게)
     added: HashSet<u64>,
+    /// 마지막으로 넣은 보관 장면(순번, 자세): 보관 장면이 없는 청크의 닻. 자세를 고치면 같이 고침
+    last_kf: Option<(u64, M3, V3)>,
     /// 닫은 청크 점이 든 세계 칸(점 칸, 키 → 점 수): 둘레가 찬 새 점은 뺌. 청크 자세가 바뀌면 처음부터 다시 셈
     occ: HashMap<u64, u16>,
     /// 지금까지 자세를 고친 청크 수 · 걸린 시간(초)
@@ -342,7 +347,7 @@ pub struct ChunkMap {
 
 impl ChunkMap {
     pub fn new(vox: f64, min_obs: u8) -> ChunkMap {
-        ChunkMap { vox, min_obs, run: new_run(), chunks: vec![], next_id: 0, added: HashSet::new(), occ: HashMap::new(), n_repose: 0, t_repose: 0.0, tsdf_peak: 0, n_add: 0, t_add: 0.0, n_carved: 0, t_carve: 0.0, batch: false, batch_dirty: false }
+        ChunkMap { vox, min_obs, run: new_run(), chunks: vec![], next_id: 0, added: HashSet::new(), last_kf: None, occ: HashMap::new(), n_repose: 0, t_repose: 0.0, tsdf_peak: 0, n_add: 0, t_add: 0.0, n_carved: 0, t_carve: 0.0, batch: false, batch_dirty: false }
     }
 
     pub fn has(&self, seq: u64) -> bool {
@@ -365,14 +370,24 @@ impl ChunkMap {
         });
         if !open {
             self.close_last();
-            self.chunks.push(Chunk { id: self.next_id, seq, rel: (I3, [0.0; 3]), r: *r, p: *pwc, nkf: 0, tsdf: Some(Tsdf::default()), all: vec![], all_col: vec![], pts: vec![], col: vec![], miss: vec![], ball: ([0.0; 3], 0.0), ver: 0, written: 0, pose_ver: 0 });
+            self.chunks.push(Chunk { id: self.next_id, seq, own: seq.is_some(), rel: (I3, [0.0; 3]), r: *r, p: *pwc, nkf: 0, tsdf: Some(Tsdf::default()), all: vec![], all_col: vec![], pts: vec![], col: vec![], miss: vec![], ball: ([0.0; 3], 0.0), ver: 0, written: 0, pose_ver: 0 });
             self.next_id += 1;
         }
         let c = self.chunks.last_mut().unwrap();
-        // 닻이 없던 청크에 처음 보관 장면이 들면 그 장면에 묶음(그 장면 자세에서 본 청크 자세)
-        if let (None, Some(s)) = (c.seq, seq) {
-            c.seq = Some(s);
+        // 제 보관 장면이 없던 청크에 처음 보관 장면이 들면 그 장면에 묶음(그 장면 자세에서 본 청크 자세), 그때까지는 앞 보관 장면을 빌림
+        if let Some(s) = seq
+            && !c.own
+        {
+            (c.seq, c.own) = (Some(s), true);
             c.rel = inv_mul(&(*r, *pwc), &(c.r, c.p));
+        } else if c.seq.is_none()
+            && let Some((s, kr, kp)) = self.last_kf
+        {
+            c.seq = Some(s);
+            c.rel = inv_mul(&(kr, kp), &(c.r, c.p));
+        }
+        if let Some(s) = seq {
+            self.last_kf = Some((s, *r, *pwc));
         }
         // 카메라 → 청크 기준: q = Rcᵀ (R pc + p − pc0) = (Rcᵀ R) pc + Rcᵀ (p − pc0)
         let rt = transpose(&c.r);
@@ -529,6 +544,11 @@ impl ChunkMap {
                     moved.insert(c.id);
                 }
             }
+        }
+        if let Some((s, r, p)) = &mut self.last_kf
+            && let Some(kp) = poses.get(s)
+        {
+            (*r, *p) = *kp;
         }
         let n = moved.len();
         if n > 0 {
@@ -838,6 +858,28 @@ mod tests {
         // 같은 보관 장면은 다시 넣지 않음
         m.add(Some(7), &I, &[3.0, 0.0, 0.0], &frame(&g));
         assert_eq!(m.chunks.len(), 1);
+    }
+
+    #[test]
+    fn chunk_without_kf_borrows_previous_anchor() {
+        let mut m = ChunkMap::new(0.02, 1);
+        let g = grid(|_, _| 1.0);
+        // 보관 장면(순번 7) 청크 다음, 1 m 옮겨 보관 장면 없이만 쌓은 청크(카메라를 세워 둔 자리) → 순번 7 을 닻으로 빌림
+        m.add(Some(7), &I, &[0.0, 0.0, 0.0], &frame(&g));
+        m.add(None, &I, &[1.0, 0.0, 0.0], &frame(&g));
+        m.add(None, &I, &[1.0, 0.0, 0.0], &frame(&g));
+        assert_eq!((m.chunks[1].seq, m.chunks[1].own), (Some(7), false));
+        // 루프 클로저로 순번 7 이 2 m 옮겨지면 두 청크가 같이 옮겨 감
+        let mut poses = HashMap::new();
+        poses.insert(7u64, (I, [0.0, 2.0, 0.0]));
+        assert_eq!(m.repose(&poses), 2);
+        assert_eq!(m.chunks[1].p, [1.0, 2.0, 0.0]);
+        // 고친 뒤(새 자세로 들어오는) 다음 청크도 고친 닻 자세 기준으로 빌림, 그 청크에 보관 장면(순번 9)이 들면 그 장면으로 바꿈
+        m.add(None, &I, &[2.0, 2.0, 0.0], &frame(&g));
+        assert!(m.chunks[2].seq == Some(7) && m.chunks[2].rel.1 == [2.0, 0.0, 0.0]);
+        m.add(Some(9), &I, &[2.1, 2.0, 0.0], &frame(&g));
+        assert_eq!((m.chunks[2].seq, m.chunks[2].own), (Some(9), true));
+        assert!((m.chunks[2].rel.1[0] + 0.1).abs() < 1e-9);
     }
 
     #[test]
