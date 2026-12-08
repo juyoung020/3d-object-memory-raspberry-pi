@@ -176,7 +176,7 @@
     <label class="row"><input type="checkbox" id="c_boxes"> Object boxes (state colour)</label>
     <label class="row"><input type="checkbox" id="c_struct" checked> Structural objects</label>
     <label class="row"><input type="checkbox" id="c_gone" checked> Gone objects</label>
-    <label class="row" title="off: map points above the highest camera + 1.2 m (at most 2.5 m) and ceiling objects are hidden"><input type="checkbox" id="c_ceil"> 천장 보이기 (show ceiling)</label>
+    <label class="row" title="off: map points and objects above 2.5 m are hidden"><input type="checkbox" id="c_ceil"> 천장 보이기 (show ceiling)</label>
     <label class="row"><input type="checkbox" id="c_walls"> Walls as 2D lines</label>
     <label class="row"><input type="checkbox" id="c_map" checked> Occupancy map</label>
     <label class="row"><input type="checkbox" id="c_robot" checked> Robot</label>
@@ -521,9 +521,9 @@ function updatePointScale() { pointUniforms.scale.value = (lodOn ? rtSize().y : 
 
 function opt(id) { const e = $(id); return e.type === "checkbox" ? e.checked : (e.tagName === "SELECT" ? e.value : parseFloat(e.value)); }
 
-// ceiling cut: highest camera so far + 1.2 m, but never above CEIL_MAX (ceiling lights hang at about 2.9 m and the camera is often lifted to 1.7 m)
-const CEIL_MAX = 2.5;
-function ceilZ() { let t = -1e9; try { t = camTop; } catch (e) {} return opt("c_ceil") || !(t > -1e8) ? 1e9 : Math.min(t + 1.2, CEIL_MAX); }
+// ceiling cut: a fixed height (lab and lecture room: ceiling lights hang at 2.86–2.9 m, desks and shelves stay below 2.4 m)
+const CEIL_Z = 2.5;
+function ceilZ() { return opt("c_ceil") ? 1e9 : CEIL_Z; }
 function objVisible(o) {
   if (!opt("c_struct") && o.structural) return false;
   if (!opt("c_gone") && o.state === "gone") return false;
