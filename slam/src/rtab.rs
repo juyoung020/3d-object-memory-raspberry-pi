@@ -156,14 +156,14 @@ impl std::ops::Mul for Tf {
 
 /// 3×3 대칭 행렬 고윳값(오름차순)과 그 고유벡터(열)
 /// 깊이 점구름(몸체 축, 점마다 x y z nx ny nz)에서 가장 큰 수평면의 위쪽 법선. up = 지금 자세가 보는 위(몸체 축).
-/// 후보 = 법선이 up 과 25° 안이고 카메라보다 0.25 m 넘게 아래인 점(바닥 · 책상 윗면), 3 점 RANSAC(3 cm, 80 번) 뒤 맞은 점 PCA.
-/// 맞은 점 80 개 · 후보의 40 % 넘고 up 과 20° 안일 때만
+/// 후보 = 법선이 up 과 40° 안이고 카메라보다 0.25 m 넘게 아래인 점(바닥 · 책상 윗면), 3 점 RANSAC(3 cm, 80 번) 뒤 맞은 점 PCA.
+/// 맞은 점 80 개 · 후보의 40 % 넘고 up 과 35° 안일 때만(손에 든 카메라는 20° 넘게 숙인 채 시작하기도 함: 실시간 D435 에서 20.3°, 벽은 90° 가까이 다름)
 fn level_plane(pts: &[f32], up: &Vector3<f64>) -> Option<Vector3<f64>> {
-    let cos25 = 25f64.to_radians().cos();
+    let cos40 = 40f64.to_radians().cos();
     let mut c: Vec<Vector3<f64>> = Vec::new();
     for p in pts.chunks_exact(6) {
         let (x, n) = (Vector3::new(p[0] as f64, p[1] as f64, p[2] as f64), Vector3::new(p[3] as f64, p[4] as f64, p[5] as f64));
-        if n.iter().all(|v| v.is_finite()) && n.dot(up).abs() > cos25 && x.dot(up) < -0.25 {
+        if n.iter().all(|v| v.is_finite()) && n.dot(up).abs() > cos40 && x.dot(up) < -0.25 {
             c.push(x);
         }
     }
@@ -180,7 +180,7 @@ fn level_plane(pts: &[f32], up: &Vector3<f64>) -> Option<Vector3<f64>> {
     for _ in 0..80 {
         let (a, b, d) = (c[rnd(c.len())], c[rnd(c.len())], c[rnd(c.len())]);
         let Some(n) = (b - a).cross(&(d - a)).try_normalize(1e-9) else { continue };
-        if n.dot(up).abs() < cos25 {
+        if n.dot(up).abs() < cos40 {
             continue;
         }
         let k = c.iter().filter(|x| (n.dot(x) - n.dot(&a)).abs() < 0.03).count();
@@ -200,7 +200,7 @@ fn level_plane(pts: &[f32], up: &Vector3<f64>) -> Option<Vector3<f64>> {
     if n.dot(up) < 0.0 {
         n = -n;
     }
-    (n.angle(up) < 20f64.to_radians()).then_some(n)
+    (n.angle(up) < 35f64.to_radians()).then_some(n)
 }
 
 fn sym_eig(m: &Matrix3<f64>) -> ([f64; 3], [Vector3<f64>; 3]) {
