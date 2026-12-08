@@ -14,8 +14,9 @@
   #boot { position:absolute; inset:0; display:flex; align-items:center; justify-content:center; pointer-events:none; color:var(--mute); font-size:14px; letter-spacing:.08em; z-index:3; transition:opacity .4s; }
   #boot.gone { opacity:0; }
   #labels { position:absolute; inset:0; pointer-events:none; overflow:hidden; }
-  .lbl { position:absolute; transform:translate(-50%,-100%); background:rgba(16,19,27,.72); color:#eef1f7; padding:2px 9px; border-radius:999px; font-size:11px; white-space:nowrap;
+  .lbl { position:absolute; left:0; top:0; will-change:translate; transform:translate(-50%,-100%); background:rgba(16,19,27,.72); color:#eef1f7; padding:2px 9px; border-radius:999px; font-size:11px; white-space:nowrap;
     border:1px solid rgba(255,255,255,.10); backdrop-filter:blur(6px); -webkit-backdrop-filter:blur(6px); box-shadow:0 2px 10px rgba(0,0,0,.35); }
+  body.flat * { backdrop-filter:none !important; -webkit-backdrop-filter:none !important; box-shadow:none !important; }
   .lbl.room { font-size:13px; font-weight:600; padding:3px 12px; }
   .lbl.obj::before { content:""; display:inline-block; width:7px; height:7px; border-radius:50%; background:var(--c, #2ea043); margin-right:6px; vertical-align:1px; }
   .lbl.hot { font-size:12.5px; padding:4px 12px; background:rgba(16,19,27,.86); border-color:rgba(106,168,255,.55); z-index:2; }
@@ -250,6 +251,9 @@ const QS = new URLSearchParams(location.search);
 const GPU_NAME = (() => { try { const gl = document.createElement("canvas").getContext("webgl"), x = gl.getExtension("WEBGL_debug_renderer_info"), n = String(gl.getParameter(x ? x.UNMASKED_RENDERER_WEBGL : gl.RENDERER)); const l = gl.getExtension("WEBGL_lose_context"); if (l) l.loseContext(); return n; } catch (e) { return ""; } })();
 const WEAK_GPU = /V3D|VideoCore|Broadcom|Mali|Adreno|PowerVR|llvmpipe|SwiftShader|softpipe/i.test(GPU_NAME);
 const renderer = new THREE.WebGLRenderer({ antialias:!WEAK_GPU, alpha:true });   // transparent clear: the page gradient is the background
+// weak GPU (Pi 5 V3D): no backdrop blur / shadows on the panels and labels — every blurred panel over the WebGL canvas is re-blurred on
+// every drawn frame (about 3× the frame time on the board). ?flat=0 / ?flat=1 override
+if (QS.has("flat") ? QS.get("flat") === "1" : WEAK_GPU) document.body.classList.add("flat");
 renderer.setClearColor(0x000000, 0);
 host.appendChild(renderer.domElement);
 let quality = QS.get("quality") || "high";   // normal quality by default on every screen; ?quality=low only when asked (a saved choice never forces Low)
@@ -393,12 +397,18 @@ function resize() {
 addEventListener("resize", () => { resize(); invalidate(); }); resize();
 controls.addEventListener("change", invalidate);
 
+// Materials are disposed after the next drawn frame: three deletes a shader program when its last material is disposed, so the scene
+// graph redraw (every view update: all its lines, cubes and pills rebuilt) recompiled the same 4–5 programs each time — on the Pi 5
+// about 120 program links in 25 s, the page drawing one frame a second. Drawn first, the new materials take the programs over.
+const matRetired = [];
+function retireMat(m) { matRetired.push(m); }
+function flushRetired() { for (const m of matRetired.splice(0)) m.dispose(); }
 // Points that share a cached geometry are marked userData.shared: the group must not dispose that geometry.
 function disposeGroup(g) {
   for (const c of [...g.children]) {
     g.remove(c);
     c.traverse(o => {
-      if (o.material) { if (o.material.map && !o.userData.keepMap) o.material.map.dispose(); o.material.dispose(); }
+      if (o.material) { if (o.material.map && !o.userData.keepMap) o.material.map.dispose(); retireMat(o.material); }
       if (o.geometry && !o.userData.shared) o.geometry.dispose();
     });
   }
@@ -554,7 +564,7 @@ async function loadMap() {
   const ver = r.headers.get("X-Ver"), px = new Uint8Array(await r.arrayBuffer());
   const g = view.grid, key = [w, h, g.origin[0], g.origin[1], g.resolution].join("|");
   if (!mapState || mapState.key !== key || full) {
-    if (mapState) { mapState.tex.dispose(); mapState.mesh.geometry.dispose(); mapState.mesh.material.dispose(); gMap.remove(mapState.mesh); }
+    if (mapState) { mapState.tex.dispose(); mapState.mesh.geometry.dispose(); retireMat(mapState.mesh.material); gMap.remove(mapState.mesh); }
     const rgba = new Uint8Array(w * h * 4);
     const tex = new THREE.DataTexture(rgba, w, h, THREE.RGBAFormat);
     tex.magFilter = THREE.NearestFilter; tex.minFilter = THREE.NearestFilter;
@@ -565,7 +575,7 @@ async function loadMap() {
     mapState = { w, h, rgba, tex, mesh, ver, key, res, ox:g.origin[0], oy:g.origin[1] };
     paintRows(px, 0, h - 1);
   } else if (y0 <= y1) {
-    paintRows(px, y0, y1);
+    paintRows(px, y0, y1); markAligned(0, h - 1 - y1, w - 1, h - 1 - y0);
   }
   mapState.ver = ver; mapState.tex.needsUpdate = true;
   queueAligned();
@@ -587,8 +597,11 @@ function setWallTheta(th) {
   if (on && alignTheta !== 0 && Math.abs(th - alignTheta) < 0.25 * Math.PI / 180) return;   // ignore jitter of the estimate
   alignTheta = on ? th : 0; queueAligned();
 }
+// changed map cells since the last aligned redraw (texture coords, inclusive): only the rotated cells they touch are resampled and uploaded
+let alignDirty = null;
+function markAligned(x0, y0, x1, y1) { if (!alignDirty) alignDirty = { x0, y0, x1, y1 }; else { const d = alignDirty; d.x0 = Math.min(d.x0, x0); d.y0 = Math.min(d.y0, y0); d.x1 = Math.max(d.x1, x1); d.y1 = Math.max(d.y1, y1); } }
 function queueAligned() { if (!alignQueued) { alignQueued = true; setTimeout(() => { alignQueued = false; drawAligned(); }, 100); } }
-function dropAligned() { if (alignState) { alignState.tex.dispose(); alignState.mesh.geometry.dispose(); alignState.mesh.material.dispose(); gMap.remove(alignState.mesh); alignState = null; } }
+function dropAligned() { if (alignState) { alignState.tex.dispose(); alignState.mesh.geometry.dispose(); retireMat(alignState.mesh.material); gMap.remove(alignState.mesh); alignState = null; } }
 function drawAligned() {
   if (!mapState) { dropAligned(); return; }
   if (alignTheta === 0) { dropAligned(); mapState.mesh.visible = true; invalidate(); return; }
@@ -598,20 +611,34 @@ function drawAligned() {
     const u = c * x + s * y, v = -s * x + c * y;
     u0 = Math.min(u0, u); u1 = Math.max(u1, u); v0 = Math.min(v0, v); v1 = Math.max(v1, v);
   }
-  const W = Math.ceil((u1 - u0) / res) + 1, H = Math.ceil((v1 - v0) / res) + 1;
+  const W = Math.ceil((u1 - u0) / res) + 1, H = Math.ceil((v1 - v0) / res) + 1, key = [mapState.key, w, h, th].join("|");
   if (!alignState || alignState.W !== W || alignState.H !== H) {
     dropAligned();
     const out = new Uint8Array(W * H * 4), tex = new THREE.DataTexture(out, W, H, THREE.RGBAFormat);
     tex.magFilter = THREE.NearestFilter; tex.minFilter = THREE.NearestFilter;
     const mesh = new THREE.Mesh(new THREE.PlaneGeometry(W * res, H * res), mapMat(tex));
     gMap.add(mesh);
-    alignState = { W, H, out, tex, mesh };
+    alignState = { W, H, out, tex, mesh, key:"" };
   }
   const { out, tex, mesh } = alignState;
+  // same map and angle: only the rotated cells over the changed map cells (± 1 cell: a cell reads its 2 × 2 neighbours), one sub-upload;
+  // the whole grid on a new map, size or angle (a big lab map is ~10⁶ cells: tens of ms per full pass on the Pi 5)
+  let i0 = 0, i1 = W - 1, j0 = 0, j1 = H - 1;
+  if (alignState.src !== rgba) { alignState.src = rgba; alignState.key = ""; }   // a new map buffer: whole grid
+  const part = alignState.key === key && alignDirty;
+  if (part) {
+    const d = alignDirty, X0 = ox + (d.x0 - 1) * res, X1 = ox + (d.x1 + 2) * res, Y0 = oy + (d.y0 - 1) * res, Y1 = oy + (d.y1 + 2) * res;
+    let a0 = Infinity, a1 = -Infinity, b0 = Infinity, b1 = -Infinity;
+    for (const [x, y] of [[X0, Y0], [X1, Y0], [X0, Y1], [X1, Y1]]) { const u = c * x + s * y, v = -s * x + c * y; a0 = Math.min(a0, u); a1 = Math.max(a1, u); b0 = Math.min(b0, v); b1 = Math.max(b1, v); }
+    i0 = Math.max(0, Math.floor((a0 - u0) / res) - 1); i1 = Math.min(W - 1, Math.ceil((a1 - u0) / res) + 1);
+    j0 = Math.max(0, Math.floor((b0 - v0) / res) - 1); j1 = Math.min(H - 1, Math.ceil((b1 - v0) / res) + 1);
+  }
+  alignDirty = null;
+  if (alignState.key === key && !part) return;   // nothing changed
   const occ = (x, y) => x >= 0 && y >= 0 && x < w && y < h && rgba[(y * w + x) * 4] === OCC_GREY;
-  for (let j = 0; j < H; j++) {
+  for (let j = j0; j <= j1; j++) {
     const v = v0 + (j + 0.5) * res;
-    for (let i = 0; i < W; i++) {
+    for (let i = i0; i <= i1; i++) {
       const u = u0 + (i + 0.5) * res, o = (j * W + i) * 4;
       const fx = (c * u - s * v - ox) / res - 0.5, fy = (s * u + c * v - oy) / res - 0.5, x0 = Math.floor(fx), y0 = Math.floor(fy);
       if (occ(x0, y0) || occ(x0 + 1, y0) || occ(x0, y0 + 1) || occ(x0 + 1, y0 + 1)) { out[o] = out[o+1] = out[o+2] = OCC_GREY; out[o+3] = 255; continue; }
@@ -623,7 +650,14 @@ function drawAligned() {
   }
   const cu = u0 + W * res / 2, cv = v0 + H * res / 2;
   mesh.position.set(c * cu - s * cv, s * cu + c * cv, 0); mesh.rotation.z = th;
-  tex.needsUpdate = true; mapState.mesh.visible = false; invalidate();
+  let up = false;
+  if (part && i1 >= i0 && j1 >= j0) {
+    const iw = i1 - i0 + 1, sub = new Uint8Array(iw * (j1 - j0 + 1) * 4);
+    for (let j = j0; j <= j1; j++) sub.set(out.subarray((j * W + i0) * 4, (j * W + i1 + 1) * 4), (j - j0) * iw * 4);
+    up = texSub(tex, i0, j0, iw, j1 - j0 + 1, renderer.getContext().UNSIGNED_BYTE, sub);
+  }
+  if (!up) tex.needsUpdate = true;
+  alignState.key = key; mapState.mesh.visible = false; invalidate();
 }
 
 // ---------------- object point clouds ----------------
@@ -802,15 +836,28 @@ function subSplatMat() {
 }
 function subMat() {
   const sp = view && view.scene_points, vox = ((sp && sp.voxel) || 0.01) * opt("n_ssize");
-  const kind = quality === "high" && opt("n_sop") >= 1 ? "splat" : "square";
+  const kind = quality === "high" && opt("n_sop") >= 1 && !WEAK_GPU ? "splat" : "square";   // weak GPU: squares (no discard, ~35 % less per point)
   if (sub.mat && sub.kind !== kind) { sub.mat.dispose(); sub.mat = null; }
   if (!sub.mat) {
     sub.kind = kind; sub.mat = kind === "splat" ? subSplatMat() : pointMat({ size:vox, vertexColors:true, square:true, opacity:opt("n_sop"), mono:true });
     for (const c of sub.map.values()) c.mesh.material = sub.mat;
   }
-  if (kind === "splat") { sub.mat.uniforms.uSize.value = vox * SUB_SPLAT_K; octQuality(sub.mat); }
-  else { sub.mat.uniforms.uSize.value = vox; sub.mat.uniforms.uOpacity.value = opt("n_sop"); }
+  sub.size = kind === "splat" ? vox * SUB_SPLAT_K : vox;
+  sub.mat.uniforms.uSize.value = sub.size * (sub.boost || 1);
+  if (kind === "splat") octQuality(sub.mat); else sub.mat.uniforms.uOpacity.value = opt("n_sop");
   return sub.mat;
+}
+// Weak GPU (Pi 5 V3D): at most SUB_BUDGET map points a frame. The V3D spends ~55 ms per million points (vertex bound: a smaller canvas
+// does not help), so the 4.4 M points of the 8-minute lab map drew at 4 fps. Every chunk's points arrive shuffled (stream worker), so
+// drawing the first fraction f of each chunk is an even thinning of the whole map; the points grow by 1/√f to keep the surfaces closed.
+const SUB_BUDGET = +(QS.get("subbudget") || (WEAK_GPU ? 800000 : 0));
+function subLod() {
+  if (!SUB_BUDGET || !sub.mat) return;
+  let n = 0; for (const c of sub.map.values()) { const a = c.mesh.geometry.attributes.position; if (a) n += a.count; }
+  const f = Math.min(1, SUB_BUDGET / Math.max(n, 1));
+  for (const c of sub.map.values()) { const g = c.mesh.geometry, a = g.attributes.position; if (a) { const k = f < 1 ? Math.ceil(a.count * f) : Infinity; if (g.drawRange.count !== k) g.setDrawRange(0, k); } }
+  const b = Math.min(2.5, 1 / Math.sqrt(f));
+  if (b !== sub.boost) { sub.boost = b; sub.mat.uniforms.uSize.value = sub.size * b; }
 }
 function subPose(c, p, o) {   // p: r (row order) then translation; points are mm → scale 0.001
   const s = 0.001, m = c.mesh.matrix;
@@ -1572,10 +1619,13 @@ $("wsave").onclick = () => {
 function ensureLabel(key, text, cls) {
   let e = labelEls.get(key);
   if (!e) { e = document.createElement("div"); e.className = "lbl" + (cls ? " " + cls : ""); $("labels").appendChild(e); labelEls.set(key, e); }
+  else if (e._hid) { e.style.display = ""; e._hid = false; }
   if (typeof text === "object") { if (e._sig !== text.sig) { e._sig = text.sig; e.innerHTML = text.html; e._sz = null; } }   // {html, sig}: scene-graph object pill with its photo
   else if (e.textContent !== text) { e.textContent = text; e._sz = null; }
   return e;
 }
+// placed with the CSS translate property (no layout per frame; left/top moved every label through layout on every drawn frame)
+function labelAt(e, x, y) { const t = x.toFixed(1) + "px " + y.toFixed(1) + "px"; if (e._at !== t) { e._at = t; e.style.translate = t; } }
 function labelSize(e) { if (!e._sz) e._sz = [e.offsetWidth, e.offsetHeight]; return e._sz; }
 const _v = new THREE.Vector3();
 function updateLabels() {
@@ -1587,14 +1637,14 @@ function updateLabels() {
       _v.set(...pos).project(camera);
       if (_v.z > 1 || Math.abs(_v.x) > 1.1 || Math.abs(_v.y) > 1.1) return;
       const e = ensureLabel(key, text, cls);
-      const x = (_v.x + 1) / 2 * w, y = (1 - _v.y) / 2 * h; e.style.left = x + "px";
+      const x = (_v.x + 1) / 2 * w, y = (1 - _v.y) / 2 * h;
       const hit = r => boxes.some(b => r.left < b.right + 2 && r.right > b.left - 2 && r.top < b.bottom + 1 && r.bottom > b.top - 1);
       // label boxes from the cached size (measured once per text): no layout read per label per frame (that forced a layout each time)
       const [lw, lh] = labelSize(e);
       let r;
       for (const dy of avoid ? [0, -1, 1] : [0]) {   // spot taken: try one label height above, then below
         const ty = y + dy * lh; r = cls === "gobj" ? { left:x + 12, right:x + 12 + lw, top:ty - lh / 2, bottom:ty + lh / 2 } : { left:x - lw / 2, right:x + lw / 2, top:ty - lh, bottom:ty };   // gobj: card to the right of its cube
-        if (!avoid || !hit(r)) { e.style.top = ty + "px"; break; } r = null;
+        if (!avoid || !hit(r)) { labelAt(e, x, ty); break; } r = null;
       }
       if (!r) return;
       boxes.push(r); want.add(key);
@@ -1605,7 +1655,7 @@ function updateLabels() {
       if (!best || Math.abs(best[1]) > 1) return;
       const e = ensureLabel(key, text, "layer"); want.add(key);
       const [lw, lh] = labelSize(e), L = Math.max((best[0] + 1) / 2 * w - 14, lw + 8), T = (1 - best[1]) / 2 * h;
-      e.style.left = L + "px"; e.style.top = T + "px";
+      labelAt(e, L, T);
       boxes.push({ left:L - lw, right:L, top:T - lh / 2, bottom:T + lh / 2 });
     };
     for (const id of new Set([selected, hoverId])) {   // hovered / selected object: one pill with the state dot
@@ -1653,7 +1703,10 @@ function updateLabels() {
       const e = labelEls.get("o" + o.id); if (e) e.style.setProperty("--c", "#" + new THREE.Color(o.state === "gone" ? 0x6b7280 : opt("c_cls") ? classCol(o.name) : STATE_COL[o.state] ?? 0xc83cc8).getHexString());
     }
   }
-  for (const [k, e] of labelEls) if (!want.has(k)) { e.remove(); labelEls.delete(k); }
+  // labels not placed this frame are hidden, not removed: a pill that loses its spot for a frame (another label, off screen) comes back
+  // without rebuilding its photo card and measuring it again; one hidden for 10 s is removed
+  const now = performance.now();
+  for (const [k, e] of labelEls) if (!want.has(k)) { if (!e._hid) { e.style.display = "none"; e._hid = true; e._ht = now; } else if (now - e._ht > 10000) { e.remove(); labelEls.delete(k); } }
 }
 
 // ---------------- selection / panel ----------------
@@ -2265,6 +2318,14 @@ async function run(url) {
     await new Promise(r => setTimeout(r, 1000));
   }
 }
+// chunk points (u32 n, n × i16 xyz, n × u8 rgb) in random order: any prefix is an even sample of the chunk (weak-GPU point budget)
+function shuffle(b) {
+  const n = new DataView(b).getUint32(0, true), P = new Int16Array(b, 4, 3 * n), C = new Uint8Array(b, 4 + 6 * n, 3 * n);
+  for (let i = n - 1; i > 0; i--) {
+    const j = (Math.random() * (i + 1)) | 0, a = 3 * i, z = 3 * j;
+    for (let k = 0; k < 3; k++) { const p = P[a + k]; P[a + k] = P[z + k]; P[z + k] = p; const c = C[a + k]; C[a + k] = C[z + k]; C[z + k] = c; }
+  }
+}
 function frame(u8) {
   const t = performance.timeOrigin + performance.now(), dv = new DataView(u8.buffer), out = { t, bytes:u8.length }, tr = [];
   const str16 = o => [dec.decode(u8.subarray(o + 2, o + 2 + dv.getUint16(o, true))), o + 2 + dv.getUint16(o, true)];
@@ -2310,7 +2371,7 @@ function frame(u8) {
       out.sub = { run, reset, ids, vers, ns, poses, gone }; tr.push(ids.buffer, vers.buffer, ns.buffer, poses.buffer, gone.buffer);
     } else if (tag === 9) {
       const k = dv.getUint32(a, true), pts = []; let p = a + 4;
-      for (let i = 0; i < k; i++) { const id = dv.getUint32(p, true), ver = dv.getUint32(p + 4, true), l = dv.getUint32(p + 8, true); const b = u8.buffer.slice(p + 12, p + 12 + l); pts.push({ id, ver, b }); tr.push(b); p += 12 + l; }
+      for (let i = 0; i < k; i++) { const id = dv.getUint32(p, true), ver = dv.getUint32(p + 4, true), l = dv.getUint32(p + 8, true); const b = u8.buffer.slice(p + 12, p + 12 + l); shuffle(b); pts.push({ id, ver, b }); tr.push(b); p += 12 + l; }
       out.pts = pts;
     }
   }
@@ -2334,7 +2395,7 @@ function applyMapDelta(d) {
   const key = [d.w, d.h, g.origin[0], g.origin[1], g.resolution].join("|"), res = g.resolution;
   let whole = false;
   if (!mapState || mapState.w !== d.w || mapState.h !== d.h || d.full) {
-    if (mapState) { mapState.tex.dispose(); mapState.mesh.geometry.dispose(); mapState.mesh.material.dispose(); gMap.remove(mapState.mesh); }
+    if (mapState) { mapState.tex.dispose(); mapState.mesh.geometry.dispose(); retireMat(mapState.mesh.material); gMap.remove(mapState.mesh); }
     const rgba = new Uint8Array(d.w * d.h * 4), tex = new THREE.DataTexture(rgba, d.w, d.h, THREE.RGBAFormat);
     tex.magFilter = THREE.NearestFilter; tex.minFilter = THREE.NearestFilter;
     const mesh = new THREE.Mesh(new THREE.PlaneGeometry(d.w * res, d.h * res), mapMat(tex));
@@ -2351,6 +2412,7 @@ function applyMapDelta(d) {
   for (const t of d.tiles) {
     for (let r = 0; r < t.h; r++) rgba.set(t.rgba.subarray(r * t.w * 4, (r + 1) * t.w * 4), ((t.y + r) * w + t.x) * 4);
     if (!whole && !texSub(mapState.tex, t.x, t.y, t.w, t.h, gl.UNSIGNED_BYTE, t.rgba)) whole = true;
+    markAligned(t.x, t.y, t.x + t.w - 1, t.y + t.h - 1);
   }
   if (whole) mapState.tex.needsUpdate = true;
   mapState.ver = d.ver; planMapFit();
@@ -2607,7 +2669,7 @@ function b64bytes(b64) { const bin = atob(b64), a = new Uint8Array(bin.length); 
 function onMapEvent(d) {
   const key = [d.w, d.h, d.ox, d.oy, d.res].join("|");
   if (!mapState || mapState.key !== key) {
-    if (mapState) { mapState.tex.dispose(); mapState.mesh.geometry.dispose(); mapState.mesh.material.dispose(); gMap.remove(mapState.mesh); }
+    if (mapState) { mapState.tex.dispose(); mapState.mesh.geometry.dispose(); retireMat(mapState.mesh.material); gMap.remove(mapState.mesh); }
     const rgba = new Uint8Array(d.w * d.h * 4);
     for (let i = 0; i < d.w * d.h; i++) { rgba[4*i] = rgba[4*i+1] = rgba[4*i+2] = 205; rgba[4*i+3] = 0; }   // unknown = transparent
     const tex = new THREE.DataTexture(rgba, d.w, d.h, THREE.RGBAFormat);
@@ -2627,7 +2689,7 @@ function onMapEvent(d) {
       rgba[o] = rgba[o+1] = rgba[o+2] = v <= 90 ? OCC_GREY : v; rgba[o+3] = v === 205 ? 0 : 255;   // texture row y = scenemap row y (already bottom-up): no flip
     }
   }
-  mapState.tex.needsUpdate = true;
+  mapState.tex.needsUpdate = true; markAligned(d.x0, d.y0, d.x1, d.y1);
   if (alignTheta !== 0) queueAligned();
   gMap.visible = opt("c_map"); invalidate();
 }
@@ -2779,7 +2841,7 @@ async function startLive() {
   const es = new EventSource("/stream");
   es.addEventListener("reset", () => {   // a new run: forget the old map, trail and summary
     loadRobotKind().then(invalidate);   // the new run may be another robot
-    if (mapState) { mapState.tex.dispose(); mapState.mesh.geometry.dispose(); mapState.mesh.material.dispose(); gMap.remove(mapState.mesh); mapState = null; }
+    if (mapState) { mapState.tex.dispose(); mapState.mesh.geometry.dispose(); retireMat(mapState.mesh.material); gMap.remove(mapState.mesh); mapState = null; }
     dropAligned(); alignTheta = 0;
     trailN = 0; trailLast = null; if (trail) trail.geometry.setDrawRange(0, 0);
     view = null; objs.clear(); selected = null; hoverId = null; viewSeen = false; drawHighlight(); poseCur.init = false; poseTgt.has = false; hhCur.init = false; hhTgt.has = false; robotGrp = null; liveGrid = null;
@@ -2865,7 +2927,7 @@ function frame() {
   monoUni.on.value = opt("c_mono") ? 1 : 0; monoUni.zhi.value = camTop > -1e8 ? Math.max(2.0, camTop + 1.2) : 2.5;   // map shade: floor (z 0) → about the ceiling (highest camera + 1.2 m)
   monoUni.ceil.value = planMode ? PLAN_BAND[1] : opt("c_ceil") || !(camTop > -1e8) ? 1e9 : camTop + 1.2;   // chunked map: same ceiling cut as the octree
   monoUni.floor.value = planMode ? PLAN_BAND[0] : -1e9;
-  updatePointScale(); octUpdate(); renderFrame(); updateLabels();
+  updatePointScale(); octUpdate(); subLod(); renderFrame(); flushRetired(); updateLabels();
   perf.frames++; perf.renderMs += performance.now() - tr;
   met.frames++; met.rms += performance.now() - tr;
   if (poseWall) { met.lat.push(Date.now() - poseWall); poseWall = 0; }
