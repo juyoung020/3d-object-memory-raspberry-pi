@@ -176,7 +176,7 @@
     <label class="row"><input type="checkbox" id="c_boxes"> Object boxes (state colour)</label>
     <label class="row"><input type="checkbox" id="c_struct" checked> Structural objects</label>
     <label class="row"><input type="checkbox" id="c_gone" checked> Gone objects</label>
-    <label class="row" title="off: map points above the highest camera + 1.2 m and ceiling objects are hidden"><input type="checkbox" id="c_ceil"> 천장 보이기 (show ceiling)</label>
+    <label class="row" title="off: map points above the highest camera + 1.2 m (at most 2.5 m) and ceiling objects are hidden"><input type="checkbox" id="c_ceil"> 천장 보이기 (show ceiling)</label>
     <label class="row"><input type="checkbox" id="c_walls"> Walls as 2D lines</label>
     <label class="row"><input type="checkbox" id="c_map" checked> Occupancy map</label>
     <label class="row"><input type="checkbox" id="c_robot" checked> Robot</label>
@@ -521,10 +521,13 @@ function updatePointScale() { pointUniforms.scale.value = (lodOn ? rtSize().y : 
 
 function opt(id) { const e = $(id); return e.type === "checkbox" ? e.checked : (e.tagName === "SELECT" ? e.value : parseFloat(e.value)); }
 
+// ceiling cut: highest camera so far + 1.2 m, but never above CEIL_MAX (ceiling lights hang at about 2.9 m and the camera is often lifted to 1.7 m)
+const CEIL_MAX = 2.5;
+function ceilZ() { let t = -1e9; try { t = camTop; } catch (e) {} return opt("c_ceil") || !(t > -1e8) ? 1e9 : Math.min(t + 1.2, CEIL_MAX); }
 function objVisible(o) {
   if (!opt("c_struct") && o.structural) return false;
   if (!opt("c_gone") && o.state === "gone") return false;
-  if (!opt("c_ceil") && /ceiling/i.test(o.name || "")) return false;
+  if (!opt("c_ceil") && (/ceiling/i.test(o.name || "") || (o.pos && o.pos[2] > ceilZ()))) return false;
   return true;
 }
 
@@ -1292,7 +1295,7 @@ function octUpdate() {
     s.p.visible = hi > lo; if (hi > lo) s.g.setDrawRange(lo, hi - lo);
   }
   octFlush(R);
-  octUni.ceil.value = opt("c_ceil") || !(camTop > -1e8) ? 1e9 : camTop + 1.2;   // ceiling cut: highest camera so far + 1.2 m (about the ceiling; walls reach 2.9 m in a room scanned at 1.4–1.6 m)
+  octUni.ceil.value = ceilZ();   // ceiling cut (ceilZ)
   const m = R.meta; octUni.nodes.value = R.tex; octUni.vox.value = m.vox; octUni.g.value = m.g; octUni.depthL.value = m.depth;
   oct.drawn = drawn; oct.nDrawn = nDrawn;
   const el = $("octinfo"); if (el) { let segs = 0; for (const b of R.blocks.values()) segs += b.segs.length; el.textContent = `points ${(drawn / 1e6).toFixed(2)} M drawn (${nDrawn} nodes, ${segs} pools) · budget ${(octBudget() / 1e6).toFixed(1)} M · map ${R.nodes.size} nodes`; }
@@ -2925,7 +2928,7 @@ function frame() {
   }
   gMap.visible = opt("c_map") || planMode; grid.visible = !planMode; if (planMode) floorPad.visible = false;   // plan: the 2D map is the floor (white, walls black) on the light page
   monoUni.on.value = opt("c_mono") ? 1 : 0; monoUni.zhi.value = camTop > -1e8 ? Math.max(2.0, camTop + 1.2) : 2.5;   // map shade: floor (z 0) → about the ceiling (highest camera + 1.2 m)
-  monoUni.ceil.value = planMode ? PLAN_BAND[1] : opt("c_ceil") || !(camTop > -1e8) ? 1e9 : camTop + 1.2;   // chunked map: same ceiling cut as the octree
+  monoUni.ceil.value = planMode ? PLAN_BAND[1] : ceilZ();   // chunked map: same ceiling cut as the octree
   monoUni.floor.value = planMode ? PLAN_BAND[0] : -1e9;
   updatePointScale(); octUpdate(); subLod(); renderFrame(); flushRetired(); updateLabels();
   perf.frames++; perf.renderMs += performance.now() - tr;
