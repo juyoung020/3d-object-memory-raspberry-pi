@@ -311,19 +311,32 @@ pub struct SegRaw {
     pub pw: usize,
     /// 머리 출력 모델(NPU 만, 상위 300 고르기를 이 프로그램이 함): 단계 3 개마다 (상자 4, 점수 1, 계수 pc) 의 buf 안 시작. 없으면 det 가 [300, 6 + pc]
     pub heads: Option<[[usize; 3]; 3]>,
+    /// 머리 출력 모델의 클래스 수(점수 로짓 채널: ObjectSAM 1, COCO 80)
+    pub nc: usize,
 }
 
-/// 머리 출력(상자 거리 [4,n,n] · 점수 로짓 [1,n,n] · 계수 [pc,n,n], 보폭 8 · 16 · 32)에서 점수 conf 이상만 골라 [k, 6 + pc] 행으로(점수 큰 순, 최대 300).
-/// 모델 안 후처리(ONNX: 시그모이드 → 상위 300 → 상자 = (격자 + 0.5 ∓ 거리) × 보폭)와 같은 값. 로짓 문턱을 먼저 견줘 시그모이드는 남은 것만
-pub fn heads_to_det(buf: &[f32], heads: &[[usize; 3]; 3], pc: usize, s: usize, conf: f32, out: &mut Vec<f32>) {
+/// 머리 출력(상자 거리 [4,n,n] · 점수 로짓 [nc,n,n] · 계수 [pc,n,n], 보폭 8 · 16 · 32)에서 점수 conf 이상만 골라 [k, 6 + pc] 행으로(점수 큰 순, 최대 300).
+/// 칸마다 가장 높은 클래스 하나(nc = 1 이면 ObjectSAM, 80 이면 COCO). 모델 안 후처리(ONNX: 시그모이드 → 상위 300 → 상자 = (격자 + 0.5 ∓ 거리) × 보폭)와 같은 값.
+/// 로짓 문턱을 먼저 견줘 시그모이드는 남은 것만
+pub fn heads_to_det(buf: &[f32], heads: &[[usize; 3]; 3], nc: usize, pc: usize, s: usize, conf: f32, out: &mut Vec<f32>) {
     let thr = (conf / (1.0 - conf)).ln();
-    let mut cand: Vec<(f32, u8, u32)> = Vec::new();
+    let mut cand: Vec<(f32, u8, u32, u8)> = Vec::new();
+    let mut best: Vec<(f32, u8)> = Vec::new();
     for (l, hd) in heads.iter().enumerate() {
         let n = s >> (3 + l);
-        let cls = &buf[hd[1]..hd[1] + n * n];
-        for (i, &v) in cls.iter().enumerate() {
-            if v >= thr {
-                cand.push((1.0 / (1.0 + (-v).exp()), l as u8, i as u32));
+        let nn = n * n;
+        best.clear();
+        best.resize(nn, (thr, u8::MAX));
+        for k in 0..nc.max(1) {
+            for (b, &v) in best.iter_mut().zip(&buf[hd[1] + k * nn..hd[1] + (k + 1) * nn]) {
+                if v >= b.0 {
+                    *b = (v, k as u8);
+                }
+            }
+        }
+        for (i, &(v, k)) in best.iter().enumerate() {
+            if k != u8::MAX {
+                cand.push((1.0 / (1.0 + (-v).exp()), l as u8, i as u32, k));
             }
         }
     }
@@ -333,37 +346,59 @@ pub fn heads_to_det(buf: &[f32], heads: &[[usize; 3]; 3], pc: usize, s: usize, c
     }
     cand.sort_by(|a, b| b.0.total_cmp(&a.0));
     out.clear();
-    for &(sc, l, i) in &cand {
+    for &(sc, l, i, k) in &cand {
         let (hd, n, st) = (&heads[l as usize], s >> (3 + l), (8u32 << l) as f32);
         let (i, nn) = (i as usize, n * n);
         let (ax, ay) = ((i % n) as f32 + 0.5, (i / n) as f32 + 0.5);
         let b = |k: usize| buf[hd[0] + k * nn + i];
-        out.extend_from_slice(&[(ax - b(0)) * st, (ay - b(1)) * st, (ax + b(2)) * st, (ay + b(3)) * st, sc, 0.0]);
+        out.extend_from_slice(&[(ax - b(0)) * st, (ay - b(1)) * st, (ax + b(2)) * st, (ay + b(3)) * st, sc, k as f32]);
         out.extend((0..pc).map(|k| buf[hd[2] + k * nn + i]));
     }
 }
 
 /// 전처리 단계: 레터박스. 추론과 다른 스레드에서 돌려도 된다.
 pub fn seg_pre(rgb: &[u8], w: usize, h: usize, inp: &mut SegIn) {
-    inp.geom = letterbox_keep(rgb, w, h, SEG_S, &mut inp.u8, inp.lb_wh == Some((w, h)));
+    let keep = inp.lb_wh == Some((w, h));
+    inp.geom = letterbox_keep(rgb, w, h, SEG_S, &mut inp.u8, keep);
     inp.lb_wh = Some((w, h));
+    common::prof::copy(common::prof::C::SegLetterbox, if keep { (SEG_S - 2 * inp.geom.px) * (SEG_S - 2 * inp.geom.py) * 3 } else { SEG_S * SEG_S * 3 });
 }
 
 /// 후처리 단계: 마스크 해독. 추론과 다른 스레드에서 돌려도 된다.
 pub fn seg_post(raw: &SegRaw, geom: LbGeom, w: usize, h: usize, conf: f32) -> Vec<Det> {
-    let dets = seg_post_any(raw, geom, w, h, conf);
-    // 클래스 없는 물체 모델(ObjectSAM)만 받는다: 클래스가 둘 이상인 모델(COCO 등)은 멈춤
-    if let Some(d) = dets.iter().find(|d| d.cls != 0) {
-        panic!("--seg: 클래스 {} 을 낸 모델 — 클래스 없는 ObjectSAM 분할 모델(1 클래스)만 쓴다", d.cls);
-    }
-    dets
+    seg_post_any(raw, geom, w, h, conf)
+}
+
+/// COCO 80 종 분할 모델(YOLO26-seg)이면 true: 물체 이름을 검출 클래스로 붙임(`make_seg` 가 모델 파일 이름으로 정함)
+pub static COCO_MODEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// COCO 80 종 이름(클래스 번호 순)
+pub const COCO: [&str; 80] = [
+    "person", "bicycle", "car", "motorcycle", "airplane", "bus", "train", "truck", "boat", "traffic light",
+    "fire hydrant", "stop sign", "parking meter", "bench", "bird", "cat", "dog", "horse", "sheep", "cow",
+    "elephant", "bear", "zebra", "giraffe", "backpack", "umbrella", "handbag", "tie", "suitcase", "frisbee",
+    "skis", "snowboard", "sports ball", "kite", "baseball bat", "baseball glove", "skateboard", "surfboard", "tennis racket", "bottle",
+    "wine glass", "cup", "fork", "knife", "spoon", "bowl", "banana", "apple", "sandwich", "orange",
+    "broccoli", "carrot", "hot dog", "pizza", "donut", "cake", "chair", "couch", "potted plant", "bed",
+    "dining table", "toilet", "tv", "laptop", "mouse", "remote", "keyboard", "cell phone", "microwave", "oven",
+    "toaster", "sink", "refrigerator", "book", "clock", "vase", "scissors", "teddy bear", "hair drier", "toothbrush",
+];
+/// 검출의 물체 이름: COCO 모델이면 클래스 이름, 클래스 없는 모델(ObjectSAM)이면 "object"
+pub fn det_name(cls: usize) -> &'static str {
+    if COCO_MODEL.load(std::sync::atomic::Ordering::Relaxed) { COCO.get(cls).copied().unwrap_or("object") } else { "object" }
+}
+/// COCO 80 종 중 바깥 물체(차 · 동물 · 신호등 · 스키 등): 실내 기억에는 넣지 않음(트롤리 연구실 재생에서 벽 모서리가 airplane 으로 세 번 넘게 잡혀 이름표로 뜸)
+pub const OUTDOOR: [&str; 22] = ["car", "motorcycle", "airplane", "bus", "train", "truck", "boat", "traffic light", "fire hydrant", "stop sign", "parking meter",
+    "horse", "sheep", "cow", "elephant", "bear", "zebra", "giraffe", "skis", "snowboard", "kite", "surfboard"];
+/// 물체 기억에 넣을 검출인지: 바깥 물체 클래스가 아니면
+pub fn indoor(cls: usize) -> bool {
+    !OUTDOOR.contains(&det_name(cls))
 }
 
 fn seg_post_any(raw: &SegRaw, geom: LbGeom, w: usize, h: usize, conf: f32) -> Vec<Det> {
     if let Some(hd) = &raw.heads {
         thread_local!(static DET: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) });
         return DET.with_borrow_mut(|det| {
-            heads_to_det(&raw.buf, hd, raw.pc, SEG_S, conf, det);
+            heads_to_det(&raw.buf, hd, raw.nc, raw.pc, SEG_S, conf, det);
             decode(det, &raw.buf[raw.proto.0..raw.proto.0 + raw.proto.1], raw.pc, raw.ph, raw.pw, SEG_S, geom, w, h, conf)
         });
     }
@@ -371,6 +406,9 @@ fn seg_post_any(raw: &SegRaw, geom: LbGeom, w: usize, h: usize, conf: f32) -> Ve
 }
 
 /// 분할 실행기. 단계 셋(전처리 `seg_pre` → 추론 `infer` → 후처리 `seg_post`)으로 나뉘고, `run` 은 셋을 차례로 한다.
+/// 작업 끝 알림: 올릴 때 준 표(tag)를 받는다
+pub type Notify = std::sync::Arc<dyn Fn(u64) + Send + Sync>;
+
 pub trait Segmenter: Send {
     /// 추론만(NPU·모델 호출, 실행기 입력 형식 맞춤 포함). 결과는 raw 에 담는다.
     fn infer(&mut self, inp: &SegIn, raw: &mut SegRaw);
@@ -380,13 +418,21 @@ pub trait Segmenter: Send {
     fn direct(&mut self, _rgb: &[u8], _w: usize, _h: usize, _conf: f32) -> Option<Vec<Det>> {
         None
     }
-    /// 추론을 올려만 두고 돌아올 수 있으면 작업 번호를 준다(NPU 코어 여럿에 여러 장을 함께 올림, `--npu-jobs`). 결과는 `collector` 가 준 함수로 받는다.
-    fn submit(&mut self, _inp: &SegIn) -> Option<i32> {
+    /// 추론을 올려만 두고 바로 돌아올 수 있으면 작업 번호를 준다. 결과는 raw 에 바로 쓰이고(NPU) 끝나면 `set_notify` 로 단 함수가
+    /// notify(tag) 를 부른다(어느 스레드에서든). 알림을 받으면 `take` 로 결과를 맞춘다.
+    /// inp · raw 버퍼는 `take` 까지 옮겨도 되지만(힙 자리 그대로) 크기를 바꾸면 안 된다
+    fn submit(&mut self, _inp: &SegIn, _raw: &mut SegRaw, _tag: u64) -> Option<i32> {
         None
     }
-    /// `submit` 한 작업의 결과를 다른 스레드에서 받는 함수. 실행기보다 먼저 없앤다.
-    fn collector(&self) -> Option<Box<dyn FnMut(i32, &mut SegRaw) + Send>> {
-        None
+    /// 작업 끝 알림을 단다(`submit` 한 작업마다 한 번). 비동기 실행기만 true
+    fn set_notify(&mut self, _n: Notify) -> bool {
+        false
+    }
+    /// 끝 알림을 받은 작업의 결과를 raw 에 맞춘다(기다리지 않음)
+    fn take(&mut self, _id: i32, _raw: &mut SegRaw) {}
+    /// 함께 올려 둘 수의 상한(NPU 는 --npu-jobs 그대로, 실행 스레드 하나인 PC ONNX 는 1: 더 올려도 줄만 길어져 장면 지연만 는다)
+    fn max_jobs(&self) -> usize {
+        usize::MAX
     }
     fn run(&mut self, rgb: &[u8], w: usize, h: usize, conf: f32) -> Vec<Det> {
         let (mut inp, mut raw) = std::mem::take(self.scratch());
@@ -413,18 +459,79 @@ fn session(path: &str) -> ort::session::Session {
     b.commit_from_file(path).unwrap_or_else(|e| panic!("onnx model {path}: {e}"))
 }
 
+/// ONNX 실행 결과: 검출 [300, 6 + pc] 와 원형 [pc, ph, pw] 를 이어 붙인 버퍼
+#[cfg(feature = "onnx")]
+struct OnnxOut {
+    id: i32,
+    buf: Vec<f32>,
+    det: usize,
+    p: (usize, usize, usize),
+}
+#[cfg(feature = "onnx")]
+type Pools = std::sync::Arc<std::sync::Mutex<(Vec<Vec<f32>>, Vec<Vec<f32>>)>>;
+
+/// PC: 세션을 맡은 실행 스레드 하나에 올리고(NPU 의 비동기 실행과 같은 길) 결과는 올린 순서대로 받는다.
+/// 입력(f32 NCHW)·출력 버퍼는 돌려쓴다
 #[cfg(feature = "onnx")]
 pub struct OnnxSeg {
-    sess: ort::session::Session,
+    tx: Option<std::sync::mpsc::Sender<(i32, u64, Vec<f32>)>>,
+    notify: std::sync::Arc<std::sync::OnceLock<Notify>>,
+    rx: std::sync::Arc<std::sync::Mutex<std::sync::mpsc::Receiver<OnnxOut>>>,
+    /// 입력 f32 버퍼 줄, 출력 버퍼 줄
+    pool: Pools,
+    th: Option<std::thread::JoinHandle<()>>,
+    next: i32,
     scratch: (SegIn, SegRaw),
-    f32: Vec<f32>, // 모델 입력(f32 NCHW /255)
 }
 #[cfg(feature = "onnx")]
 impl OnnxSeg {
     pub fn new(env: &ort::environment::Environment, path: &str) -> OnnxSeg {
         let _ = env;
-        OnnxSeg { sess: session(path), scratch: Default::default(), f32: vec![] }
+        let mut sess = session(path);
+        let (tx, rx_in) = std::sync::mpsc::channel::<(i32, u64, Vec<f32>)>();
+        let (tx_out, rx) = std::sync::mpsc::channel::<OnnxOut>();
+        let pool: Pools = Default::default();
+        let pool_w = pool.clone();
+        let notify: std::sync::Arc<std::sync::OnceLock<Notify>> = Default::default();
+        let notify_w = notify.clone();
+        let th = std::thread::Builder::new().name("seg-onnx".into()).spawn(move || {
+            crate::out::thread_role(crate::out::Role::Infer);
+            common::prof::track_thread();
+            for (id, tag, f) in rx_in {
+                let t = ort::value::TensorRef::from_array_view(([1usize, 3, SEG_S, SEG_S], &f[..])).unwrap();
+                let out = sess.run(ort::inputs![t]).expect("onnx run");
+                let (_, det) = out[0].try_extract_tensor::<f32>().unwrap();
+                let (ps, proto) = out[1].try_extract_tensor::<f32>().unwrap();
+                let mut buf = pool_w.lock().unwrap().1.pop().unwrap_or_default();
+                buf.clear();
+                buf.extend_from_slice(det);
+                buf.extend_from_slice(proto);
+                common::prof::copy(common::prof::C::SegOnnxOut, (det.len() + proto.len()) * 4);
+                let o = OnnxOut { id, buf, det: det.len(), p: (ps[1] as usize, ps[2] as usize, ps[3] as usize) };
+                drop(out);
+                pool_w.lock().unwrap().0.push(f);
+                if tx_out.send(o).is_err() {
+                    break;
+                }
+                if let Some(n) = notify_w.get() {
+                    n(tag);
+                }
+            }
+        }).unwrap();
+        OnnxSeg { tx: Some(tx), notify, rx: std::sync::Arc::new(std::sync::Mutex::new(rx)), pool, th: Some(th), next: 0, scratch: Default::default() }
     }
+}
+/// 올린 순서대로 결과 하나를 받아 raw 에(버퍼를 바꿔 끼움: 복사 없음, 옛 버퍼는 줄로)
+#[cfg(feature = "onnx")]
+fn onnx_take(rx: &std::sync::Mutex<std::sync::mpsc::Receiver<OnnxOut>>, pool: &Pools, id: i32, raw: &mut SegRaw) {
+    let o = rx.lock().unwrap().recv().expect("분할 실행 스레드");
+    assert_eq!(o.id, id, "분할 결과 순서");
+    let old = std::mem::replace(&mut raw.buf, o.buf);
+    pool.lock().unwrap().1.push(old);
+    raw.det = (0, o.det);
+    raw.proto = (o.det, raw.buf.len() - o.det);
+    (raw.pc, raw.ph, raw.pw) = o.p;
+    raw.heads = None;
 }
 #[cfg(feature = "onnx")]
 impl Segmenter for OnnxSeg {
@@ -432,17 +539,37 @@ impl Segmenter for OnnxSeg {
         &mut self.scratch
     }
     fn infer(&mut self, inp: &SegIn, raw: &mut SegRaw) {
-        nchw_f32(&inp.u8, SEG_S, &mut self.f32);
-        let t = ort::value::TensorRef::from_array_view(([1usize, 3, SEG_S, SEG_S], &self.f32[..])).unwrap();
-        let out = self.sess.run(ort::inputs![t]).expect("onnx run");
-        let (_, det) = out[0].try_extract_tensor::<f32>().unwrap();
-        let (ps, proto) = out[1].try_extract_tensor::<f32>().unwrap();
-        raw.buf.clear();
-        raw.buf.extend_from_slice(det);
-        raw.buf.extend_from_slice(proto);
-        raw.det = (0, det.len());
-        raw.proto = (det.len(), proto.len());
-        (raw.pc, raw.ph, raw.pw) = (ps[1] as usize, ps[2] as usize, ps[3] as usize);
+        let id = self.submit(inp, raw, 0).unwrap();
+        onnx_take(&self.rx, &self.pool, id, raw);
+    }
+    /// 실행 스레드가 끝나면 notify(표)
+    fn submit(&mut self, inp: &SegIn, _raw: &mut SegRaw, tag: u64) -> Option<i32> {
+        let mut f = self.pool.lock().unwrap().0.pop().unwrap_or_default();
+        nchw_f32(&inp.u8, SEG_S, &mut f);
+        common::prof::copy(common::prof::C::SegNchw, f.len() * 4);
+        let id = self.next;
+        self.next = self.next.wrapping_add(1);
+        self.tx.as_ref().unwrap().send((id, tag, f)).expect("분할 실행 스레드");
+        Some(id)
+    }
+    fn set_notify(&mut self, n: Notify) -> bool {
+        let _ = self.notify.set(n);
+        true
+    }
+    fn take(&mut self, id: i32, raw: &mut SegRaw) {
+        onnx_take(&self.rx, &self.pool, id, raw);
+    }
+    fn max_jobs(&self) -> usize {
+        1
+    }
+}
+#[cfg(feature = "onnx")]
+impl Drop for OnnxSeg {
+    fn drop(&mut self) {
+        self.tx.take();
+        if let Some(th) = self.th.take() {
+            let _ = th.join();
+        }
     }
 }
 
@@ -464,11 +591,12 @@ struct Layout {
     proto: (usize, usize),
     p: (usize, usize, usize),
     heads: Option<[[usize; 3]; 3]>,
+    nc: usize,
 }
 #[cfg(feature = "dxrt")]
 impl Layout {
     fn apply(&self, raw: &mut SegRaw) {
-        (raw.det, raw.proto, raw.heads) = (self.det, self.proto, self.heads);
+        (raw.det, raw.proto, raw.heads, raw.nc) = (self.det, self.proto, self.heads, self.nc);
         (raw.pc, raw.ph, raw.pw) = self.p;
     }
 }
@@ -486,10 +614,12 @@ impl DxSeg {
                     hd[k] = eng.f32_span(i).0;
                 }
             }
-            common::info!("seg: NPU 만 도는 머리 출력 모델 {path}(상위 고르기는 이 프로그램이)");
-            Layout { det: (0, 0), proto: eng.f32_span(pi), p: (ps[1] as usize, ps[2] as usize, ps[3] as usize), heads: Some(heads) }
+            // 클래스 수 = 보폭 8 점수 머리 크기 / 80²
+            let nc = eng.f32_span(find("one2one_cv3.0/").unwrap()).1 / ((SEG_S / 8) * (SEG_S / 8));
+            common::info!("seg: NPU 만 도는 머리 출력 모델 {path}(클래스 {nc} 개, 상위 고르기는 이 프로그램이)");
+            Layout { det: (0, 0), proto: eng.f32_span(pi), p: (ps[1] as usize, ps[2] as usize, ps[3] as usize), heads: Some(heads), nc }
         } else {
-            panic!("--seg {path}: NPU 만 도는 머리 출력(출력 10 개) ObjectSAM 모델이 아님 — tools npu_prep 으로 만든 objectsam-*.dxnn 을 쓴다");
+            panic!("--seg {path}: NPU 만 도는 머리 출력(출력 10 개) 모델이 아님 — tools npu_prep 으로 끊은 objectsam-*.dxnn 이나 머리 출력 yolo26-*-seg.dxnn 을 쓴다");
         };
         DxSeg { eng, scratch: Default::default(), lay }
     }
@@ -499,26 +629,25 @@ impl Segmenter for DxSeg {
     fn scratch(&mut self) -> &mut (SegIn, SegRaw) {
         &mut self.scratch
     }
-    /// 동기 호출. 결과를 raw 버퍼에 바로 받아, 후처리 스레드가 그것을 읽는 동안 다음 장면을 돌린다.
+    /// 동기 호출. 결과를 raw 버퍼에 바로 받는다.
     fn infer(&mut self, inp: &SegIn, raw: &mut SegRaw) {
         self.eng.run_into(&inp.u8, &mut raw.buf);
         self.lay.apply(raw);
     }
-    fn submit(&mut self, inp: &SegIn) -> Option<i32> {
-        Some(self.eng.submit(&inp.u8))
+    /// 올리면서 받을 버퍼(raw.buf)를 함께 넘김: NPU 결과가 거기에 바로 쓰인다(받을 때 DXRT 안 버퍼에서 3.3 MB 를 다시 복사하지 않음)
+    fn submit(&mut self, inp: &SegIn, raw: &mut SegRaw, tag: u64) -> Option<i32> {
+        Some(self.eng.submit_tagged(&inp.u8, &mut raw.buf, tag))
     }
-    fn collector(&self) -> Option<Box<dyn FnMut(i32, &mut SegRaw) + Send>> {
-        // 모델 안에 CPU 작업(DXRT 가 ONNX Runtime 으로 돌림)이 있는 파일은 한 장씩만: 여러 장을 함께 올리면
-        // 보드가 Illegal instruction 으로 죽거나 멈춘 적이 있다(2026-11-15). NPU 만 도는 머리 출력 모델만 겹쳐 올린다
-        if self.lay.heads.is_none() {
-            common::info!("seg: 모델 안에 CPU 작업이 있어 --npu-jobs 를 1 로 둠");
-            return None;
+    /// 끝 알림: `--npu-wake thread`(기본) = 기다림 스레드 npu-wait-seg, `callback` = DXRT 콜백
+    fn set_notify(&mut self, n: Notify) -> bool {
+        self.eng.on_done(dx::wake(), "seg", n);
+        true
+    }
+    fn take(&mut self, id: i32, raw: &mut SegRaw) {
+        if self.eng.callback_mode() {
+            self.eng.waiter().wait(id); // 이미 끝남: 작업 자리만 놓음
         }
-        let (w, lay) = (self.eng.waiter(), self.lay);
-        Some(Box::new(move |id, raw| {
-            w.wait_into(id, &mut raw.buf);
-            lay.apply(raw);
-        }))
+        self.lay.apply(raw);
     }
 }
 

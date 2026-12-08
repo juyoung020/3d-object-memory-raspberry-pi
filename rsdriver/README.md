@@ -44,7 +44,7 @@ librealsense 값과의 대응: `rs2_get_frame_timestamp`×1e-3 → `info.t_ms ×
 ## 도구
 
 - `rsd_info [--size 640x480] [--serial S] [--dump 폴더]` — 보정값·깊이 단위를 JSON 으로(f32 는 16진 비트도). `--dump` 는 HWM 원래 바이트(`gvd`·`coeff`·`rgb`·`new`·`depth_table` .bin)를 저장. 카메라가 없으면 끝 코드 2.
-- `rsd_rec <폴더> [장면=60] [--size WxH] [--color-size WxH] [--fps 30] [--exposure ms] [--gain g] [--emitter on|off] [--skip 30]` — 녹화 폴더(`rgb/` `depth/` `depth_raw/` `depth_rs/` + 목록, `calib.json`)에 원본 `yuyv/*.bin` 과 `frames.tsv`(장치 시각·순번·장면 번호·노출·감도·YUYV/Z16/RGB/정렬 FNV 해시·대기·정렬 시간)를 더 쓴다. `depth_rs/` 에는 rsdriver 정렬 결과가 들어간다.
+- `rsd_rec <폴더> [장면=60] [--size WxH] [--color-size WxH] [--fps 15] [--exposure ms | --ae-cap ms] [--gain g] [--emitter on|off] [--ir] [--raw] [--skip 30]` — 녹화 폴더(`rgb/` `depth/`(rsdriver 정렬) + 목록, `calib.json`)와 `frames.tsv`(장치 시각·순번·장면 번호·노출·감도·YUYV/Z16/RGB/정렬 FNV 해시·대기·정렬 시간, 장면마다 바로 씀). `--raw` 면 정렬 전 깊이 `depth_raw/` 와 원본 `yuyv/*.bin` 도 쓴다. PNG 는 빠른 압축(fdeflate). 녹화 순서와 빈틈 검사: [docs/realsense_input.md](../docs/realsense_input.md) "녹화".
 
 ## 같은 결과 확인 (PC, 카메라 없이)
 
@@ -68,4 +68,4 @@ librealsense 값과의 대응: `rs2_get_frame_timestamp`×1e-3 → `info.t_ms ×
 2. 보정값: `rsd_info --dump calib_raw > rsd.json` — fx·fy·cx·cy·깊이 단위(보드 D435 값은 [docs/realsense_input.md](../docs/realsense_input.md) 첫 절). `calib_raw/*.bin` 은 PC 로 가져와 `tests/data` 에 실제 D435 표로 추가한다.
 3. 컬러 변환: 보드에서 `cargo test --release`(NEON 규칙 해시 시험)가 통과하면 librealsense NEON 빌드와 같은 YUYV 에서 같은 RGB.
 4. 시각·짝: `rsd_rec /tmp/rsd 90` 의 `frames.tsv` 에서 `color_ts_us − depth_ts_us` 가 ±16.7 ms 안, 장면 번호가 1 씩 느는지. 30 장/초 유지(`wait_ms` 중앙 ≈ 33).
-5. 제어: `rsd_rec /tmp/e 60 --exposure 10 --gain 64` → `frames.tsv` 노출 100(0.1 ms 단위)·감도 64. 돌리는 동안 다른 창에서 `v4l2-ctl -d <컬러 노드> -C auto_exposure,exposure_time_absolute,gain,exposure_dynamic_framerate` 로 1·100·64·0 확인. `--emitter off` 로 녹화하면 `depth_raw/` 의 IR 점무늬 채움이 줄어든다.
+5. 제어: `rsd_rec /tmp/e 60 --exposure 10 --gain 64 --raw` → `frames.tsv` 노출 100(0.1 ms 단위)·감도 64. 돌리는 동안 다른 창에서 `v4l2-ctl -d <컬러 노드> -C auto_exposure,exposure_time_absolute,gain,exposure_dynamic_framerate` 로 1·100·64·0 확인. `--emitter off` 로 녹화하면 `depth_raw/` 의 IR 점무늬 채움이 줄어든다.

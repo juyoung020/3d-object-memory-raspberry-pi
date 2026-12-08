@@ -11,6 +11,7 @@ path = "src/lib.rs"
 
 [dependencies]
 libc = "0.2"
+image = { version = "0.25", default-features = false, features = ["png"] }
 tools = { path = "../tools" }
 
 

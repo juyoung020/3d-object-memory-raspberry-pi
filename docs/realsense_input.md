@@ -15,15 +15,18 @@
 
 | 항목 | 값 | 이유 |
 |---|---|---|
-| 컬러 | RGB8 640×480 @30 | memmap·RTAB-Map 입력 크기. RTAB-Map 보드 설정(`rtabmap_pi.ini`)이 30 장/초 기준 |
-| 깊이 | Z16 640×480 @30 (848×480 도 시험) | 컬러와 같은 크기면 정렬이 가장 가볍다(PC 0.6 ms). 848×480 은 Min-Z 가 비슷하고 가로 시야가 넓지만 정렬이 1.6 배. 두 해상도의 시야각은 `rsd_info --size 848x480` 의 보정값으로 비교해 정한다 |
+| 컬러 | RGB8 640×480 @15 | memmap·RTAB-Map 입력 크기. 위치 추적이 놓친 구간에서도 따라가는 속도(녹화 쓰기도 밀리지 않음) |
+| 깊이 | Z16 640×480 @15 (848×480 도 시험) | 컬러와 같은 크기면 정렬이 가장 가볍다(PC 0.6 ms). 848×480 은 Min-Z 가 비슷하고 가로 시야가 넓지만 정렬이 1.6 배. 두 해상도의 시야각은 `rsd_info --size 848x480` 의 보정값으로 비교해 정한다 |
+| 적외선 | 왼쪽 Y8 640×480 @15(깊이와 같은 노출) | 위치 추적 영상(글로벌 셔터, 깊이가 이 격자에서 계산됨). 정렬 전 깊이와 함께 원본 RTAB-Map 에 넘기고, 나온 위치는 depth_to_color 로 컬러 카메라 위치가 된다(`slam/src/io/rsdriver.rs`) |
 | 레이저(이미터) | 켬 | 무늬 없는 벽·책상 면에도 깊이가 나온다. 점무늬가 컬러에 찍히는지는 녹화 `rgb/` 로 확인(찍히면 RTAB-Map 특징점이 점무늬에 붙음) |
 | 프리셋 | 기본(Default) | 채움과 정확도 균형. 경계 잡음이 크면 `--preset high_accuracy`(구멍이 늘고 틀린 깊이가 준다)와 비교 |
 | 자동 노출 | 깊이·컬러 켬, 컬러 노출 우선(auto exposure priority) 끔 | 어두운 곳에서도 30 장/초 유지(노출 우선이 켜져 있으면 프레임 수가 떨어짐) |
 | 시각 | 전역 시각(global time, 기본 켬) | 깊이·컬러·PC 시계를 같은 축으로 |
 | 처음 30 장 | 버림 | 자동 노출이 자리 잡을 때까지 |
 
-D435 입력(rsdriver)과 녹화 도구 `rsd_rec` 이 위 값을 건다(`rsd_rec` 은 `--size`, `--fps`, `--exposure`, `--gain`, `--emitter`, `--skip` 으로 바꿈).
+D435 입력(rsdriver)과 녹화 도구 `rsd_rec` 이 위 값을 건다(`rsd_rec` 은 `--size`, `--fps`, `--exposure`, `--ae-cap`, `--gain`, `--emitter`, `--skip` 으로 바꿈).
+
+실시간 프로그램은 `--slam "--realsense … --record <폴더>"`(보드: `SLAM_EXTRA="--record ~/rec/<이름>" bash scripts/board_run.sh`)로 뷰어를 보면서 같은 카메라 장면을 `rsd_rec` 과 같은 폴더 꼴(rgb/ · depth/ · rgb.txt · depth.txt · depth_rs.txt · calib.json)로 녹화한다. 적외선을 받으면 왼쪽 적외선 `mav0/cam0/data/<ns>.png` · 정렬 전 깊이 `depth_raw/` · `ir_times.txt` · `depth_raw.txt` 도 쓰고, 재생(`--rsdrec`)은 이것이 있으면 실시간과 같이 적외선으로 위치를 잡는다. 쓰기 스레드 하나가 장면 차례로 빠른 PNG 로 쓰고, 쓰기 줄(60 장)이 차면 그 장면만 녹화에서 빠진다(보드 111 초 1,513 장, 빠진 장면 0). 녹화는 `--rsdrec <폴더>` 로 다시 돌린다.
 
 ## 컬러 제어(rsdriver `--camera-profile`)
 
@@ -133,11 +136,34 @@ Rust 판(WSL, 같은 PC, `bench_align --core 5`, 출력 비트 동일): 640×480
 카메라를 **USB3 포트**(파란 포트)에 꽂고 `target/release` 에서:
 
 1. `rsd_info > rsd_info.json` — 장치·펌웨어·USB, 640×480 깊이·컬러 보정값과 외부 변환(rsdriver 가 장치에서 직접 읽은 값).
-2. `rsd_rec data/d435/desk01 600` — 녹화(`rgb/` · `depth/`(rsdriver 정렬) · `depth_raw/` · `calib.json` · `frames.tsv`).
+2. `rsd_rec data/d435/desk01 600` — 녹화(`rgb/` · `depth/`(rsdriver 정렬) · `calib.json` · `frames.tsv`, 아래 "녹화").
 3. 최소 거리: `rsd_rec data/d435/minz 450` 을 켜고 벽을 정면으로 1 m 에서 천천히 다가가며 가운데 깊이가 0 으로 떨어지는 거리를 적는다. 레이저 끔(`--emitter off`)과 비교.
 4. 물체 기억 입력: `rgbd2tum <녹화> <녹화>_freiburg3 fx fy cx cy 1000` 으로 TUM fr3 형식(5000/m)으로 바꿔 `ondevice --slam "--tum …"` 에 넣는다.
 
-녹화 폴더: `rgb/`(컬러), `depth/`(fast_align 정렬, 컬러 크기), `depth_raw/`(정렬 전), `depth_rs/`(rsdriver 정렬), 각 목록 `rgb.txt`·`depth.txt`·`depth_raw.txt`·`depth_rs.txt`, 짝 `association.txt`, `calib.json`(보정값·설정·SDK 정렬 구현·변환 명령), `rec_stats.json`(장면 수·시간·rs2::align 과 다른 화소). PNG 는 `image` 크레이트로 쓴다(16 비트 회색·RGB8, 화소는 원래 lodepng 판과 같음). 깊이 PNG 는 카메라 단위 그대로(1 mm = 1): 단위 바꾸기와 fr3 보정값으로 다시 그리기는 `rgbd2tum` 한 곳에서 한다(TUM 입력은 폴더 이름으로 fr1/2/3 보정값을 고르고(`common::tum`) 5000/m 로 읽음).
+## 녹화(`rsd_rec` · `scripts/rec_dataset.sh`)
+
+녹화 폴더: `rgb/`(컬러), `depth/`(rsdriver 정렬, 컬러 크기), 목록 `rgb.txt` · `depth.txt` · `depth_rs.txt`(= `depth/`), `calib.json`(보정값), `frames.tsv`(장치 시각 · 순번 · 노출 · 감도 · 해시 · 대기 · 정렬 시간). `--raw` 를 주면 정렬 전 깊이 `depth_raw/`(+ `depth_raw.txt`)와 컬러 원본 `yuyv/<시각>.bin` 도 쓰고, `frames.tsv` 의 YUYV · Z16 해시 칸이 채워진다(없으면 `-`). `--ir` 은 적외선 좌우를 EuRoC 꼴 `mav0/cam0 · cam1` 에.
+
+- 받기 스레드는 카메라만 돈다(파일 쓰기 · 잠금 없음). PNG 압축 · 쓰기는 쓰기 스레드 3 개(`--writers`)가 줄(`--queue`, 기본 150 장)에서 꺼내 하고, 목록(`rgb.txt` 등)과 `frames.tsv` 는 목록 스레드가 쓴다. SD 카드가 잠깐 멈춰도(쓰기 한 장 최대 1.8 s 를 잼) 받기 스레드는 카메라 버퍼를 계속 비운다. 줄이 꽉 차면 그 장면을 버리고 세어 끝에 `쓰기 줄이 꽉 차 버린 장면 N` 으로 알린다.
+- 받기 스레드는 `scripts/rec_dataset.sh` 에서 SCHED_FIFO 50 으로 돌고, 쓰기 · 목록 스레드는 `rsd_rec` 이 스스로 보통 우선순위로 내린다.
+- PNG 는 빠른 압축(fdeflate, 거르기 Sub)으로 쓴다. 화소는 그대로(무손실)이고 읽는 쪽은 같다.
+- `frames.tsv` 는 장면 순번 차례로 장면마다 바로 쓴다(버린 장면은 건너뜀). 녹화가 중간에 끊겨도 그때까지의 줄이 남는다. 끝 줄에 쓰기 스레드 장면당 시간(평균 · 최대)과 `frames.tsv` 줄 수.
+- `scripts/rec_dataset.sh [초=60] [장/초=15] [rsd_rec 인자…]`: 컬러 · 깊이(`rsd_rec`)와 IMU 200 Hz(`imu_rec`, `/dev/i2c-1`)를 `~/rec/ds_<시각>/` 에 바로 쓰고(SD 카드), 끝에 빈틈(이웃 장면 시각 차 > 2/장/초) 수와 `frames.tsv` 줄 수를 찍는다. 시작할 때 `sudo -n sysctl vm.dirty_background_bytes=33554432 vm.dirty_bytes=134217728` 로 쓰기 반영을 32 MB 부터 바로 시작하게 한다(재부팅까지 유지, sudo 가 안 되면 이 명령을 직접 실행). `scripts/board_all.sh` 의 녹화도 같은 값을 건다.
+
+확인: `bash scripts/rec_dataset.sh 150 15` 의 끝 줄에서 빈틈 0 곳, `frames.tsv` 줄 수 = 장면 수 − 버린 장면, `rsd_rec` 끝 줄의 버린 장면 0.
+
+보드 실측(2026-12-05, 640×480 @15, 150 초 = 2,250 장, 카메라 가만히, D435 가 USB 2 (480 Mbps)에 붙음):
+
+| 녹화 | 쓰는 곳 | 버린 장면 | 빈틈(> 0.133 s) | 쓰기 한 장 평균 / 최대 | 크기 |
+|---|---|---|---|---|---|
+| 받기 스레드가 목록 파일을 직접 쓰던 판 | SD | 0 | 3 곳, 1.87 s(카메라 순번 9 · 8 · 11 장 건너뜀) | 27.8 / 1,812 ms | 938 MB |
+| 같은 판 | 램 디스크 `/tmp` | 0 | 0 | 11.2 / 18 ms | — |
+| 지금(목록 스레드 + 받기 FIFO 50) | SD | 0 | 0 | 19.2 / 1,396 ms | 939 MB |
+| 지금 + `--ae-cap 8` | SD | 0 | 0 | 27.4 / 1,535 ms | 1.2 GB |
+
+빈틈은 SD 카드가 한 번에 1–2 s 멈출 때 받기 스레드가 목록 파일 쓰기에서 같이 멈춰 카메라 버퍼가 넘친 것이다(빈틈 앞 장면의 `wait_ms` 0.006 = 이미 밀려 있었음, 장치 시각도 같은 만큼 건너뜀).
+
+PNG 는 `image` 크레이트로 쓴다(16 비트 회색 · RGB8). 깊이 PNG 는 카메라 단위 그대로(1 mm = 1): 단위 바꾸기와 fr3 보정값으로 다시 그리기는 `rgbd2tum` 한 곳에서 한다(TUM 입력은 폴더 이름으로 fr1/2/3 보정값을 고르고(`common::tum`) 5000/m 로 읽음).
 
 ## Pi 5 에서
 

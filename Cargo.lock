@@ -1476,6 +1476,7 @@ checksum = "47b34b781b31e5d73e9fbc8689c70551fd1ade9a19e3e28cfec8580a79290cc4"
 name = "rsdriver"
 version = "0.1.0"
 dependencies = [
+ "image",
  "libc",
  "tools",
 ]
@@ -1648,9 +1649,11 @@ dependencies = [
 name = "slam"
 version = "0.1.0"
 dependencies = [
+ "cc",
  "common",
  "image",
  "nalgebra",
+ "ort",
  "rayon",
  "rsdriver",
 ]

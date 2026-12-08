@@ -132,3 +132,20 @@ mod tests {
         assert!(unpack(&[1, 2, 3]).is_none());
     }
 }
+
+/// `--seg none`: 분할 없이(검출 0 개) 위치 추적 · 점 지도만 돌린다. 분할 모델이 없는 PC 에서 위치 추적을 시험할 때
+#[derive(Default)]
+pub struct NoSeg((SegIn, SegRaw));
+
+impl Segmenter for NoSeg {
+    fn infer(&mut self, _inp: &SegIn, _raw: &mut SegRaw) {}
+    fn scratch(&mut self) -> &mut (SegIn, SegRaw) {
+        &mut self.0
+    }
+    fn direct(&mut self, _rgb: &[u8], _w: usize, _h: usize, _conf: f32) -> Option<Vec<Det>> {
+        Some(Vec::new())
+    }
+    fn run(&mut self, _rgb: &[u8], _w: usize, _h: usize, _conf: f32) -> Vec<Det> {
+        Vec::new()
+    }
+}

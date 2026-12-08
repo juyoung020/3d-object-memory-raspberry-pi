@@ -759,6 +759,10 @@ pub fn name_rooms(s: &Seg, objs: &[(u32, &str, [f64; 3], [f64; 3])], p: &Params)
     (labels, obj_room)
 }
 
+/// 다시 나누는 주기(장면 시각 초): 뷰 판마다 나누면 판을 짜는 뷰 줄이 지도 크기만큼 늦어져 물체 · 점 지도 목록도 늦게 나간다
+/// (object-memory-robot RoomTracker 의 period_s 와 같은 값)
+pub const PERIOD_S: f64 = 3.0;
+
 /// 방 번호를 실행 내내 잇는 상태: 지난 나눔과 다음 새 번호.
 #[derive(Default)]
 pub struct Tracker {
@@ -766,15 +770,21 @@ pub struct Tracker {
     prev: Option<Seg>,
     next_id: u32,
     seen: (Vec<u8>, Vec<bool>), // 지난번에 나눈 지도 그림
+    last: f64,                  // 지난번에 나눈 장면 시각
 }
 
 impl Tracker {
-    /// 점유 지도 그림(위가 +y)으로 다시 나누고 지난 나눔과 번호를 잇는다. 지도가 지난번과 같으면 지난 나눔 그대로.
-    pub fn update(&mut self, g: &GridImg, res: f64) -> &Seg {
+    /// 점유 지도 그림(위가 +y)으로 다시 나누고 지난 나눔과 번호를 잇는다. 지도가 지난번과 같거나 지난번에서 PERIOD_S 가 안 지났으면
+    /// 지난 나눔 그대로(처음 · 시각이 뒤로 가면 바로 나눔). stamp: 장면 시각(초)
+    pub fn update(&mut self, g: &GridImg, res: f64, stamp: f64) -> &Seg {
         let (w, h) = (g.w, g.h);
+        if self.prev.is_some() && stamp >= self.last && stamp - self.last < PERIOD_S {
+            return self.prev.as_ref().unwrap();
+        }
         if self.prev.as_ref().is_some_and(|p| (p.w, p.h, p.gx0, p.gy0) == (w, h, g.x0, g.y0)) && self.seen.0 == g.px() && self.seen.1 == g.wall {
             return self.prev.as_ref().unwrap();
         }
+        self.last = stamp;
         self.seen.0.clear();
         self.seen.0.extend_from_slice(g.px());
         self.seen.1.clone_from(&g.wall);

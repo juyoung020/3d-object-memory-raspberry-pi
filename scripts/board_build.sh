@@ -17,6 +17,6 @@ fi
 cd "$DIR"
 [ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env"
 # .cargo/config.toml 이 aarch64 에서 target-cpu=cortex-a76 을 건다
-cargo build --release --no-default-features --features dxrt
+cargo build --release --no-default-features --features dxrt,rtabmap
 ls -la target/release/ondevice
 echo "빌드 끝: $(git rev-parse --short HEAD) ($BRANCH)"

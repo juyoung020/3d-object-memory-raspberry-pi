@@ -7,9 +7,9 @@ use crate::seg::Det;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-/// 노드가 이만큼 넘게 움직이면 다시 쌓을 거리(m)·각도(°)
+/// 노드가 마지막으로 쌓은 위치에서 이만큼 넘게 움직이면 다시 쌓을 거리(m)·각도(°). 그 아래 보정은 모아 두었다가 넘을 때 한 번에
 pub const MOVE_T: f64 = 0.02;
-pub const MOVE_R: f64 = 1.0;
+pub const MOVE_R: f64 = 2.0;
 
 pub struct Kf {
     pub seq: u64, // 보관한 순서(다시 쌓는 동안 들어온 장면을 가려냄)
@@ -30,15 +30,65 @@ pub struct Kf {
 }
 
 struct KfZ {
-    rgb_z: Vec<u8>,   // 컬러: 채널별 면 + 왼쪽 화소와의 차 → LZ4(줄인 보관이면 비어 있음)
+    rgb_z: Vec<u8>,   // 컬러: 채널별 면 + 왼쪽 화소와의 차 → LZ4(줄인 보관이면 검출 상자 합집합 안 화소만, 줄마다 구간을 이어 한 줄로)
     depth_z: Vec<u8>, // 깊이 mm: 왼쪽 화소와의 차 → 아래·위 바이트 면 → LZ4(줄인 보관이면 4 화소 간격)
-    crops: Vec<Crop>, // 줄인 보관: 검출 상자 안 컬러·깊이
+    box_depth_z: Vec<u8>, // 줄인 보관: 검출 마스크 합집합 화소의 깊이 mm(줄 차례)
 }
 
 impl KfZ {
     fn bytes(&self) -> usize {
-        self.rgb_z.len() + self.depth_z.len() + self.crops.iter().map(|c| c.rgb_z.len() + c.depth_z.len()).sum::<usize>()
+        self.rgb_z.len() + self.depth_z.len() + self.box_depth_z.len()
     }
+}
+
+/// 검출 상자들의 합집합을 줄마다 겹치지 않는 구간으로: [(y, x0, x1)](줄 차례, 줄 안 왼쪽부터). 줄인 보관이 컬러를 남기는 곳(다시 쌓은 물체 사진 = 받은 사진).
+/// 겹친 상자의 화소를 한 번만 보관한다
+fn box_spans(dets: &[DetZ], w: usize, h: usize) -> Vec<(usize, usize, usize)> {
+    let boxes: Vec<[usize; 4]> = dets.iter().filter_map(|d| {
+        let [x1, y1, x2, y2] = d.box_.map(|v| v.max(0) as usize);
+        let (x2, y2) = (x2.min(w), y2.min(h));
+        (x2 > x1 && y2 > y1).then_some([x1, y1, x2, y2])
+    }).collect();
+    let mut out = vec![];
+    let mut iv: Vec<(usize, usize)> = vec![];
+    for y in 0..h {
+        iv.clear();
+        iv.extend(boxes.iter().filter(|b| b[1] <= y && y < b[3]).map(|b| (b[0], b[2])));
+        iv.sort_unstable();
+        let mut cur: Option<(usize, usize)> = None;
+        for &(a, b) in &iv {
+            cur = match cur {
+                Some((c0, c1)) if a <= c1 => Some((c0, c1.max(b))),
+                Some((c0, c1)) => {
+                    out.push((y, c0, c1));
+                    Some((a, b))
+                }
+                None => Some((a, b)),
+            };
+        }
+        if let Some((c0, c1)) = cur {
+            out.push((y, c0, c1));
+        }
+    }
+    out
+}
+
+/// 검출 마스크들의 합집합 화소 번호(줄 차례): 줄인 보관이 깊이를 화소마다 남기는 곳(물체 점). 보관한 검출에서 다시 만들어 따로 저장하지 않는다
+fn mask_pixels(dets: &[DetZ], w: usize, h: usize) -> Vec<u32> {
+    let mut on = vec![false; w * h];
+    for d in dets {
+        let [x1, y1, x2, _] = d.box_.map(|v| v.max(0) as usize);
+        let bw = x2.saturating_sub(x1).max(1);
+        for i in 0..d.n {
+            if d.bits[i / 8] >> (i % 8) & 1 == 1 {
+                let (x, y) = (x1 + i % bw, y1 + i / bw);
+                if x < w && y < h {
+                    on[y * w + x] = true;
+                }
+            }
+        }
+    }
+    on.iter().enumerate().filter(|(_, b)| **b).map(|(i, _)| i as u32).collect()
 }
 
 /// 점 격자 압축본: gw×gh(장면 화소 off + step 간격), 깊이 0 = 점 없음
@@ -84,16 +134,6 @@ impl DetZ {
     }
 }
 
-/// 검출 상자 안 화소(줄인 보관)
-struct Crop {
-    x: usize,
-    y: usize,
-    w: usize,
-    h: usize,
-    rgb_z: Vec<u8>,
-    depth_z: Vec<u8>,
-}
-
 const Q: usize = 4; // 줄인 보관의 깊이 화소 간격
 
 impl Kf {
@@ -119,30 +159,42 @@ impl Kf {
                 d.copy_within(src..src + w, y * w);
             }
         }
-        for c in &self.z().crops {
-            let z = unpack_depth(&c.depth_z, c.w, c.h);
-            for y in 0..c.h {
-                for x in 0..c.w {
-                    d[(c.y + y) * self.w + c.x + x] = z[y * c.w + x] as f32 * 1e-3;
-                }
+        let px = self.mask_px();
+        if !px.is_empty() {
+            let z = unpack_depth(&self.z().box_depth_z, px.len(), 1);
+            for (&i, &zv) in px.iter().zip(&z) {
+                d[i as usize] = zv as f32 * 1e-3;
             }
         }
         d
+    }
+    /// 검출 마스크 합집합 화소(줄인 보관 깊이의 화소 차례)
+    fn mask_px(&self) -> Vec<u32> {
+        self.dets.as_deref().map_or_else(Vec::new, |d| mask_pixels(d, self.w, self.h))
+    }
+    /// 검출 상자 합집합 구간(줄인 보관 컬러의 화소 차례)
+    fn spans(&self) -> Vec<(usize, usize, usize)> {
+        self.dets.as_deref().map_or_else(Vec::new, |d| box_spans(d, self.w, self.h))
     }
     /// 보관한 검출(받은 것과 같은 값)
     pub fn dets(&self) -> Option<Vec<Det>> {
         self.dets.as_ref().map(|v| v.iter().map(DetZ::unpack).collect())
     }
+    /// 컬러: 줄인 보관이면 검출 상자 안 화소만, 그 밖은 0
     pub fn rgb(&self) -> Vec<u8> {
         if !self.sparse {
             return unpack_rgb(&self.z().rgb_z, self.w, self.h);
         }
         let mut rgb = vec![0u8; self.w * self.h * 3];
-        for c in &self.z().crops {
-            let z = unpack_rgb(&c.rgb_z, c.w, c.h);
-            for y in 0..c.h {
-                let o = ((c.y + y) * self.w + c.x) * 3;
-                rgb[o..o + c.w * 3].copy_from_slice(&z[y * c.w * 3..(y + 1) * c.w * 3]);
+        let spans = self.spans();
+        let n: usize = spans.iter().map(|s| s.2 - s.1).sum();
+        if n > 0 {
+            let z = unpack_rgb(&self.z().rgb_z, n, 1);
+            let mut i = 0;
+            for &(y, x0, x1) in &spans {
+                let o = (y * self.w + x0) * 3;
+                rgb[o..o + (x1 - x0) * 3].copy_from_slice(&z[i * 3..(i + x1 - x0) * 3]);
+                i += x1 - x0;
             }
         }
         rgb
@@ -151,9 +203,23 @@ impl Kf {
     fn z(&self) -> &KfZ {
         self.z.wait()
     }
-    /// 압축이 끝날 때까지 기다림(점 작업 스레드가 채움)
+    /// 압축이 끝났는가
+    pub fn ready(&self) -> bool {
+        self.z.get().is_some()
+    }
+    /// 압축이 끝날 때까지 기다림(점 줄이 채움). 작업 풀 일꾼이면 기다리는 동안 풀의 다른 일(점 줄 포함)을 대신 돈다(일꾼을 붙잡아 생기는 교착 막기)
     pub fn wait_ready(&self) {
+        if rayon::current_thread_index().is_some() {
+            common::rt::wait_until(|| self.ready());
+        }
         let _ = self.z();
+    }
+    /// 점 격자(점 줄이 채움): wait_ready 와 같은 규칙으로 기다림
+    pub fn pts_wait(&self) -> &Option<PtsZ> {
+        if rayon::current_thread_index().is_some() {
+            common::rt::wait_until(|| self.pts.get().is_some());
+        }
+        self.pts.wait()
     }
     /// 보관 바이트: 아직 압축 전이면 None
     fn bytes(&self) -> Option<usize> {
@@ -170,23 +236,21 @@ impl Kf {
         let z = if self.sparse {
             let (qw, qh) = (w.div_ceil(Q), h.div_ceil(Q));
             let q: Vec<u16> = (0..qw * qh).map(|i| depth.mm_round((i / qw) * Q * w + (i % qw) * Q)).collect();
-            let crops = self.dets.iter().flatten().filter_map(|d| {
-                let [x1, y1, x2, y2] = d.box_.map(|v| v as usize);
-                let (x2, y2) = (x2.min(w), y2.min(h));
-                (x2 > x1 && y2 > y1).then(|| {
-                    let (cw, ch) = (x2 - x1, y2 - y1);
-                    let mut cr = Vec::with_capacity(cw * ch * 3);
-                    let mut cd = Vec::with_capacity(cw * ch);
-                    for y in y1..y2 {
-                        cr.extend_from_slice(&rgb[(y * w + x1) * 3..(y * w + x2) * 3]);
-                        cd.extend((y * w + x1..y * w + x2).map(|i| depth.mm_round(i)));
-                    }
-                    Crop { x: x1, y: y1, w: cw, h: ch, rgb_z: pack_rgb(&cr, cw, ch), depth_z: pack_depth(&cd, cw, ch) }
-                })
-            }).collect();
-            KfZ { rgb_z: vec![], depth_z: pack_depth(&q, qw, qh), crops }
+            // 컬러 = 검출 상자 합집합(겹친 상자 화소를 한 번, 줄마다 구간을 이어 한 줄로): 다시 쌓은 물체 사진이 받은 사진과 같아 사진 벡터 · 이름이 그대로.
+            // 깊이 = 검출 마스크 합집합 화소(물체 점) + 그 밖은 4 화소 간격
+            let spans = self.spans();
+            let nc: usize = spans.iter().map(|s| s.2 - s.1).sum();
+            let mut cr = Vec::with_capacity(nc * 3);
+            for &(y, x0, x1) in &spans {
+                cr.extend_from_slice(&rgb[(y * w + x0) * 3..(y * w + x1) * 3]);
+            }
+            let px = self.mask_px();
+            let cd: Vec<u16> = px.iter().map(|&i| depth.mm_round(i as usize)).collect();
+            let rgb_z = if nc > 0 { pack_rgb(&cr, nc, 1) } else { vec![] };
+            let box_depth_z = if !cd.is_empty() { pack_depth(&cd, cd.len(), 1) } else { vec![] };
+            KfZ { rgb_z, depth_z: pack_depth(&q, qw, qh), box_depth_z }
         } else {
-            KfZ { rgb_z: pack_rgb(rgb, w, h), depth_z: pack_depth_it((0..w * h).map(|i| depth.mm_round(i)), w, h), crops: vec![] }
+            KfZ { rgb_z: pack_rgb(rgb, w, h), depth_z: pack_depth_it((0..w * h).map(|i| depth.mm_round(i)), w, h), box_depth_z: vec![] }
         };
         let _ = self.z.set(z);
     }
@@ -194,6 +258,8 @@ impl Kf {
 
 pub struct KfStore {
     nodes: HashMap<u32, (M3, V3)>,
+    /// 마지막으로 쌓을 때(다시 쌓기 시작 · 처음 받음)의 노드 위치: 움직임은 여기서 잼(작은 보정이 쌓여도 놓치지 않게)
+    built: HashMap<u32, (M3, V3)>,
     held: HashSet<u32>, // 믿는 지도와 아직 안 이어진 노드
     kfs: Vec<Arc<Kf>>,
     budget: usize,
@@ -236,7 +302,7 @@ pub fn angle(a: &M3, b: &M3) -> f64 {
 
 impl KfStore {
     pub fn new(budget_mb: usize) -> KfStore {
-        KfStore { nodes: HashMap::new(), held: HashSet::new(), kfs: vec![], budget: budget_mb << 20, bytes: 0, stride: 1, count: 0, dirty: false, moved: (0.0, 0.0) }
+        KfStore { nodes: HashMap::new(), built: HashMap::new(), held: HashSet::new(), kfs: vec![], budget: budget_mb << 20, bytes: 0, stride: 1, count: 0, dirty: false, moved: (0.0, 0.0) }
     }
 
     pub fn len(&self) -> usize {
@@ -257,7 +323,7 @@ impl KfStore {
             return;
         }
         self.bytes = self.kfs.iter().map(|k| {
-            k.z.wait();
+            k.wait_ready();
             k.bytes().unwrap()
         }).sum(); // 점 격자는 점 작업 스레드가 나중에 채우니 매번 다시 셈
         while self.bytes > self.budget && self.kfs.len() > 2 {
@@ -288,7 +354,8 @@ impl KfStore {
                 continue;
             }
             if let Some(old) = old {
-                let (dt, dr) = (norm(&sub(p, &old.1)), angle(r, &old.0));
+                let b = *self.built.entry(*id).or_insert(old);
+                let (dt, dr) = (norm(&sub(p, &b.1)), angle(r, &b.0));
                 if dt > MOVE_T || dr > MOVE_R {
                     self.dirty |= !self.kfs.is_empty();
                     self.moved = (self.moved.0.max(dt), self.moved.1.max(dr));
@@ -368,6 +435,7 @@ impl KfStore {
     pub fn clear_dirty(&mut self) {
         self.dirty = false;
         self.moved = (0.0, 0.0);
+        self.built.clone_from(&self.nodes);
     }
 }
 
@@ -533,12 +601,13 @@ mod tests {
     }
 
     #[test]
-    fn sparse_keeps_grid_and_boxes() {
-        // 줄인 보관: 점유 격자 화소(8 + 16k)와 검출 상자 안은 받은 값 그대로, 나머지 깊이는 4 화소 간격 값
+    fn sparse_keeps_grid_and_masks() {
+        // 줄인 보관: 점유 격자 화소(8 + 16k)와 검출 마스크 안 깊이는 받은 값 그대로, 상자 안 컬러는 그대로 · 상자 밖은 0, 마스크 밖 깊이는 4 화소 간격 값
         let (w, h) = (64, 48);
         let d: Vec<f32> = (0..w * h).map(|i| 0.5 + (i % 97) as f32 * 0.01).collect();
         let rgb: Vec<u8> = (0..w * h * 3).map(|i| (i * 7 % 251) as u8).collect();
-        let det = Det { cls: 1, score: 0.9, box_: [10, 5, 30, 21], mask: vec![true; 20 * 16] };
+        // 상자 [10, 5, 30, 21] 안 왼쪽 절반만 마스크
+        let det = Det { cls: 1, score: 0.9, box_: [10, 5, 30, 21], mask: (0..20 * 16).map(|i| i % 20 < 10).collect() };
         let mut st = KfStore::new(100);
         st.push(0.0, 0, rz(0.0), [0.0; 3], 1.0, w, h, &rgb, &crate::depth::Depth::M(d.clone()), Some(vec![det]), true);
         let kf = &st.kfs()[0];
@@ -550,14 +619,19 @@ mod tests {
             }
         }
         for v in 5..21 {
-            for u in 10..30 {
+            for u in 10..20 {
                 assert!((d2[v * w + u] - mm(d[v * w + u])).abs() < 1e-6);
                 assert_eq!(c2[(v * w + u) * 3..(v * w + u) * 3 + 3], rgb[(v * w + u) * 3..(v * w + u) * 3 + 3]);
             }
+            for u in 20..30 {
+                assert_eq!(c2[(v * w + u) * 3..(v * w + u) * 3 + 3], rgb[(v * w + u) * 3..(v * w + u) * 3 + 3]);
+                let q = (v - v % Q) * w + (u - u % Q);
+                assert!((d2[v * w + u] - mm(d[q])).abs() < 1e-6);
+            }
         }
         assert!((d2[3 * w + 2] - mm(d[0])).abs() < 1e-6);
+        assert_eq!(c2[(3 * w + 2) * 3..(3 * w + 2) * 3 + 3], [0, 0, 0]);
     }
-
     #[test]
     fn sparse_fill_matches_per_pixel() {
         // 줄 복사로 늘린 깊이가 화소마다 계산하던 값과 비트까지 같은지(가로·세로가 Q 의 배수가 아닌 경우 포함)

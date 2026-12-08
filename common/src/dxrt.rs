@@ -109,6 +109,7 @@ unsafe extern "C" {
     fn dxrt_engine_run(e: *mut c_void, input: *const c_void, output: *mut c_void) -> c_int;
     fn dxrt_engine_run_async(e: *mut c_void, input: *const c_void, user_arg: *mut c_void, output: *mut c_void, job_id: *mut c_int) -> c_int;
     fn dxrt_engine_wait(e: *mut c_void, job_id: c_int, output: *mut c_void) -> c_int;
+    fn dxrt_engine_register_callback(e: *mut c_void, cb: DoneCb, user_data: *mut c_void) -> c_int;
     fn dxrt_engine_get_output_size(e: *mut c_void, size: *mut u64) -> c_int;
     fn dxrt_engine_get_output_tensor_info(e: *mut c_void, infos: *mut TensorInfo, count: *mut c_int) -> c_int;
     fn dxrt_engine_get_input_tensor_info(e: *mut c_void, infos: *mut TensorInfo, count: *mut c_int) -> c_int;
@@ -117,13 +118,58 @@ unsafe extern "C" {
     fn dxrt_config_set_attribute(item: c_int, attr: c_int, value: *const c_char) -> c_int;
 }
 
-/// NPU 모델 하나: 입력 바이트 그대로(u8 NHWC 또는 f32), 출력은 모든 텐서를 이어 붙인 버퍼
+/// NPU 모델 하나: 입력 바이트 그대로(u8 NHWC 또는 f32), 출력은 모든 텐서를 이어 붙인 f32 버퍼.
+/// 출력은 받을 쪽 버퍼를 올릴 때(`run_into` · `submit`) 함께 넘겨 DXRT 가 거기에 바로 쓴다(DXRT 안 버퍼 → 우리 버퍼 memcpy 없음:
+/// `dxrt_engine_wait` 는 출력 포인터가 있으면 텐서마다 memcpy, NULL 이면 건너뜀 — libdxrt 3.4.0 디스어셈블로 확인, docs/threads_npu.md)
 pub struct Engine {
     e: *mut c_void,
-    pub out: Vec<u8>,
+    /// 출력 전체 바이트(텐서를 이어 붙임)
+    pub out_len: usize,
     pub tensors: Vec<(String, Vec<i64>, usize)>, // 이름, 모양, 바이트 오프셋
     pub input: String,                          // 첫 입력 텐서 이름
+    /// 첫 입력 텐서 바이트
+    pub in_len: usize,
+    /// 끝 알림(`on_done`): 얇은 기다림 스레드에 넘길 줄, 또는 콜백이 부를 함수(엔진보다 오래 삶)
+    done: Option<Done>,
 }
+
+/// NPU 작업 끝을 루프에 알리는 길(`--npu-wake`): 콜백 = DXRT 안 스레드가 부르는 함수가 알림(우리 스레드 0),
+/// 스레드 = 모델마다 `wait` 만 하는 얇은 스레드가 올린 차례대로 기다렸다 알림
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Wake {
+    Thread,
+    Callback,
+}
+static WAKE_CB: AtomicBool = AtomicBool::new(false);
+/// `--npu-wake callback|thread`(기본 thread: 보드 시험 `ondevice npu-test` 를 통과한 뒤 callback 으로 바꿈)
+pub fn set_wake(w: Wake) {
+    WAKE_CB.store(w == Wake::Callback, Relaxed);
+}
+pub fn wake() -> Wake {
+    if WAKE_CB.load(Relaxed) { Wake::Callback } else { Wake::Thread }
+}
+
+/// 작업 끝 알림: 올릴 때 준 표(token)를 그대로 받는다. 어느 스레드에서든 불린다
+pub type Notify = std::sync::Arc<dyn Fn(u64) + Send + Sync>;
+
+type DoneCb = unsafe extern "C" fn(outs: *mut c_void, n: c_int, user_arg: *mut c_void, user_data: *mut c_void) -> c_int;
+
+enum Done {
+    /// 얇은 스레드로 (작업 번호, 표)를 넘기는 줄
+    Thread(std::sync::mpsc::Sender<(c_int, u64)>, Option<std::thread::JoinHandle<()>>),
+    /// 콜백 user_data 로 넘긴 함수(엔진을 없앨 때 함께)
+    Callback(*mut Notify),
+}
+
+/// DXRT 가 작업 끝에 부르는 함수: user_arg = 올릴 때 준 표, user_data = 알림 함수
+unsafe extern "C" fn on_job_done(_outs: *mut c_void, _n: c_int, user_arg: *mut c_void, user_data: *mut c_void) -> c_int {
+    if !user_data.is_null() {
+        let f = unsafe { &*(user_data as *const Notify) };
+        f(user_arg as u64);
+    }
+    0
+}
+
 impl Engine {
     /// 분할 모델(`--seg-npu` 코어)
     pub fn new(path: &str) -> Engine {
@@ -161,38 +207,82 @@ impl Engine {
             let mut n: c_int = 16;
             dxrt_engine_get_input_tensor_info(e, infos.as_mut_ptr(), &mut n);
             let input = if n > 0 { CStr::from_ptr(infos[0].name.as_ptr()).to_string_lossy().into_owned() } else { String::new() };
-            Ok(Engine { e, out: vec![0u8; sz as usize], tensors, input })
+            let in_len = if n > 0 { infos[0].size_in_bytes as usize } else { 0 };
+            Ok(Engine { e, out_len: sz as usize, tensors, input, in_len, done: None })
         }
     }
-    pub fn run(&mut self, input: &[u8]) {
-        unsafe {
-            if dxrt_engine_run(self.e, input.as_ptr() as *const c_void, self.out.as_mut_ptr() as *mut c_void) != 0 {
-                panic!("dxrt run: {}", CStr::from_ptr(dxrt_last_error_message()).to_string_lossy());
-            }
-        }
-    }
-    /// 결과를 받는 쪽 버퍼(f32, 모든 텐서 이어 붙임)에 바로 받기
+    /// 동기 실행: 결과를 받는 쪽 버퍼(f32, 모든 텐서 이어 붙임)에 바로 받기
     pub fn run_into(&mut self, input: &[u8], out: &mut Vec<f32>) {
-        out.resize(self.out.len().div_ceil(4), 0.0);
+        out.resize(self.out_len.div_ceil(4), 0.0);
         unsafe {
             if dxrt_engine_run(self.e, input.as_ptr() as *const c_void, out.as_mut_ptr() as *mut c_void) != 0 {
                 panic!("dxrt run: {}", CStr::from_ptr(dxrt_last_error_message()).to_string_lossy());
             }
         }
     }
-    /// 추론 하나를 NPU 에 올려 두고 바로 돌아옴(작업 번호). 입력 버퍼는 `Waiter::wait_into` 가 끝날 때까지 그대로 둔다.
-    pub fn submit(&mut self, input: &[u8]) -> i32 {
+    /// 추론 하나를 NPU 에 올려 두고 바로 돌아옴(작업 번호). 결과는 out 에 바로 쓰인다.
+    /// 입력 버퍼와 out 은 `Waiter::wait` 가 끝날 때까지 그대로 둔다(옮기지도 크기를 바꾸지도 않음 — Vec 를 옮기는 것은 괜찮음, 힙 자리는 그대로).
+    pub fn submit(&mut self, input: &[u8], out: &mut Vec<f32>) -> i32 {
+        out.resize(self.out_len.div_ceil(4), 0.0);
         let mut id: c_int = 0;
         unsafe {
-            if dxrt_engine_run_async(self.e, input.as_ptr() as *const c_void, std::ptr::null_mut(), std::ptr::null_mut(), &mut id) != 0 {
+            if dxrt_engine_run_async(self.e, input.as_ptr() as *const c_void, std::ptr::null_mut(), out.as_mut_ptr() as *mut c_void, &mut id) != 0 {
                 panic!("dxrt run_async: {}", CStr::from_ptr(dxrt_last_error_message()).to_string_lossy());
             }
         }
         id
     }
-    /// 올려 둔 작업의 결과를 다른 스레드에서 받는 손잡이. 엔진보다 먼저 없앤다.
+    /// 작업 끝 알림을 단다(`submit_tagged` 로 올린 작업마다 notify(표) 한 번). name = 기다림 스레드 이름 뒤에 붙일 모델 이름
+    pub fn on_done(&mut self, mode: Wake, name: &str, notify: Notify) {
+        match mode {
+            Wake::Callback => {
+                let p = Box::into_raw(Box::new(notify));
+                unsafe {
+                    if dxrt_engine_register_callback(self.e, on_job_done, p as *mut c_void) != 0 {
+                        panic!("dxrt register_callback: {}", CStr::from_ptr(dxrt_last_error_message()).to_string_lossy());
+                    }
+                }
+                self.done = Some(Done::Callback(p));
+            }
+            Wake::Thread => {
+                let (tx, rx) = std::sync::mpsc::channel::<(c_int, u64)>();
+                let w = self.waiter();
+                let th = std::thread::Builder::new()
+                    .name(format!("npu-wait-{name}"))
+                    .spawn(move || {
+                        crate::prof::track_thread();
+                        for (id, tag) in rx {
+                            w.wait(id);
+                            notify(tag);
+                        }
+                    })
+                    .expect("npu-wait 스레드");
+                self.done = Some(Done::Thread(tx, Some(th)));
+            }
+        }
+    }
+    /// 올리기(끝 알림 표 붙임): 결과는 out 에 바로. 끝나면 `on_done` 의 notify(tag).
+    /// 콜백 길이면 알림을 받은 뒤 `Waiter::wait(id)` 로 작업 자리를 놓는다(이미 끝나 바로 돌아옴)
+    pub fn submit_tagged(&mut self, input: &[u8], out: &mut Vec<f32>, tag: u64) -> i32 {
+        out.resize(self.out_len.div_ceil(4), 0.0);
+        let mut id: c_int = 0;
+        unsafe {
+            if dxrt_engine_run_async(self.e, input.as_ptr() as *const c_void, tag as *mut c_void, out.as_mut_ptr() as *mut c_void, &mut id) != 0 {
+                panic!("dxrt run_async: {}", CStr::from_ptr(dxrt_last_error_message()).to_string_lossy());
+            }
+        }
+        if let Some(Done::Thread(tx, _)) = &self.done {
+            let _ = tx.send((id, tag));
+        }
+        id
+    }
+    /// 끝 알림이 콜백 길인지(알림 뒤 `wait` 로 자리를 놓아야 함)
+    pub fn callback_mode(&self) -> bool {
+        matches!(self.done, Some(Done::Callback(_)))
+    }
+    /// 올려 둔 작업의 끝을 다른 스레드에서 기다리는 손잡이. 엔진보다 먼저 없앤다.
     pub fn waiter(&self) -> Waiter {
-        Waiter { e: self.e, len: self.out.len() }
+        Waiter { e: self.e }
     }
     /// 텐서 i 의 (f32 시작, 길이)
     pub fn f32_span(&self, i: usize) -> (usize, usize) {
@@ -201,29 +291,33 @@ impl Engine {
         assert!(*off % 4 == 0, "dxrt 출력 텐서 {i} 의 시작이 4 바이트 경계가 아님");
         (*off / 4, n as usize)
     }
-    pub fn f32_at(&self, i: usize) -> &[f32] {
-        let (_, shape, off) = &self.tensors[i];
-        let n: i64 = shape.iter().product();
-        unsafe { std::slice::from_raw_parts(self.out.as_ptr().add(*off) as *const f32, n as usize) }
-    }
 }
 impl Drop for Engine {
     fn drop(&mut self) {
+        // 기다림 스레드를 먼저 끝냄(줄을 닫으면 남은 작업을 다 기다리고 끝남)
+        if let Some(Done::Thread(tx, th)) = &mut self.done {
+            let (dead, _) = std::sync::mpsc::channel();
+            *tx = dead;
+            if let Some(t) = th.take() {
+                let _ = t.join();
+            }
+        }
         unsafe { dxrt_engine_destroy(self.e) }
+        if let Some(Done::Callback(p)) = self.done.take() {
+            drop(unsafe { Box::from_raw(p) });
+        }
     }
 }
 unsafe impl Send for Engine {}
 
 pub struct Waiter {
     e: *mut c_void,
-    len: usize,
 }
 impl Waiter {
-    /// 작업이 끝날 때까지 기다려 결과(f32, 모든 텐서 이어 붙임)를 받음
-    pub fn wait_into(&self, id: i32, out: &mut Vec<f32>) {
-        out.resize(self.len.div_ceil(4), 0.0);
+    /// 작업이 끝날 때까지 기다림. 결과는 `Engine::submit` 에 준 버퍼에 이미 쓰여 있다(출력 포인터 NULL = DXRT 가 다시 복사하지 않음)
+    pub fn wait(&self, id: i32) {
         unsafe {
-            if dxrt_engine_wait(self.e, id, out.as_mut_ptr() as *mut c_void) != 0 {
+            if dxrt_engine_wait(self.e, id, std::ptr::null_mut()) != 0 {
                 panic!("dxrt wait: {}", CStr::from_ptr(dxrt_last_error_message()).to_string_lossy());
             }
         }
