@@ -1397,12 +1397,14 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
                     (e.1, e.2) = (mv(&delta, &e.1), mm(&delta, &e.2));
                 }
                 let tilt = delta[2][2].clamp(-1.0, 1.0).acos().to_degrees();
+                // 바닥 높이 원점도 새 좌표로: 지금 보이는 카메라 높이가 이어지게(아직 안 정했으면 잰 높이로)
+                let h_cur = z0.map_or(cam_height(&hist_h), |z| mv(&stream_fix, &raw.1)[2] - z);
                 stream_fix = fix;
                 leveled = true;
                 UPS.lock().unwrap().clear(); // 장면별 '위'는 옛 좌표의 위
                 tilt_c = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
                 big_tilt.clear();
-                z0 = Some(mv(&stream_fix, &raw.1)[2] - cam_height(&hist_h)); // 바닥 높이 원점도 새 좌표로
+                z0 = Some(mv(&stream_fix, &raw.1)[2] - h_cur);
                 kfs.dirty = true;
                 force_rb = true;
                 common::info!("수평 버튼: 지금 카메라 자세를 수평으로 삼음(지도를 {tilt:.1}° 돌려 다시 쌓음)");
@@ -1457,10 +1459,13 @@ fn run(a: &Args, seg: Box<dyn seg::Segmenter + Send>, io: &mut LoopIo) -> Box<dy
                             for e in est_traj.iter_mut() {
                                 (e.1, e.2) = (mv(&fix, &e.1), mm(&fix, &e.2));
                             }
-                            // 바닥 높이는 기울어진 채 잰 값이라 버리고, 이 장면에서 새 좌표로 다시 잰다(바닥 = z 0)
-                            h_hold = Some(cam_height(&hist_h));
+                            // 바닥 높이 원점은 지금 보이는 카메라 높이가 새 좌표에서도 이어지게(보드 실시간: 다시 재면 1.40 → 0.52 m 로 바뀌어 지도 전체가 0.88 m 내려감).
+                            // 아직 안 정했으면 기울어진 채 잰 표본은 버리고 다시 모음
+                            match z0 {
+                                Some(z) => z0 = Some(mv(&fix, &p)[2] - (p[2] - z)),
+                                None => h_hold = Some(cam_height(&hist_h)),
+                            }
                             hist_h.clear();
-                            z0 = None;
                             // 장면별로 바닥에 맞춰 둔 '위'는 기울어진 처음 가정 좌표의 위라 버림(남기면 다시 쌓을 때 그 장면들을 다시 기울여
                             // 처음 구간의 책상 · 모니터가 0.7 ~ 0.9 m 떠 카메라가 그 사이를 지나감)
                             UPS.lock().unwrap().clear();
