@@ -9,6 +9,9 @@
 set -uo pipefail
 cd "$(dirname "$0")/.."
 export DISPLAY=${DISPLAY:-:0} XAUTHORITY=${XAUTHORITY:-$HOME/.Xauthority}
+# 앞서 켠 데모(실시간 · lab)가 있으면 끄고 시작한다(같은 포트 8091 을 씀)
+for p in $(pgrep -f "^bash scripts/board_demo.sh"); do [ "$p" != "$$" ] && kill -TERM "$p" 2>/dev/null; done
+for i in $(seq 1 30); do pgrep -f "^target/release/ondevice" > /dev/null || break; sleep 0.5; done
 bash scripts/board_vnc.sh || true
 mkdir -p data/memory
 SRC=(); [ "${1:-}" = lab ] && SRC=(--rec "$HOME/rec/trolley1126_go")
