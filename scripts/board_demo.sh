@@ -17,5 +17,5 @@ VIEW=
 [ "${1:-}" = lab ] && { bash scripts/board_view.sh > /dev/null 2>&1 & VIEW=$!; }
 stop() { trap - INT TERM EXIT; kill -TERM "$RUN" $VIEW 2>/dev/null; wait; exit 0; }
 trap stop INT TERM EXIT
-echo "실행 중: 노트북 · 폰 브라우저에서 http://$(hostname -I | cut -d' ' -f1):8091 (기록 data/memory/live.log)"
+if [ -n "$VIEW" ]; then echo "실행 중: 보드 화면에 뷰어가 곧 뜸(20 초쯤) (기록 data/memory/live.log)"; else echo "실행 중: 노트북 · 폰 브라우저에서 http://$(hostname -I | cut -d' ' -f1):8091 (기록 data/memory/live.log)"; fi
 wait "$RUN"
