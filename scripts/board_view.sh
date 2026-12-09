@@ -16,7 +16,7 @@ B=$(command -v chromium || command -v chromium-browser)
 for i in $(seq 1 600); do curl -s -o /dev/null "http://localhost:$PORT/api/mode" && break; sleep 0.5; done
 curl -s -o /dev/null "http://localhost:$PORT/api/mode" || { echo "뷰어 서버(:$PORT)가 답하지 않음" >&2; exit 1; }
 rm -rf "$HOME/.cache/ondevice-view/Default/Cache" "$HOME/.cache/ondevice-view/Default/Code Cache" "$HOME/.cache/ondevice-view/Default/Service Worker"
-exec taskset -c "$CORE" nice -n 10 "$B" --app="http://localhost:$PORT/${Q:+?$Q}" --kiosk --noerrdialogs --disable-infobars \
+exec taskset -c "$CORE" nice -n 10 "$B" --app="http://localhost:$PORT/${Q:+?$Q}" --kiosk --noerrdialogs --disable-infobars --password-store=basic \
   --no-first-run --disable-features=Translate --password-store=basic --user-data-dir="$HOME/.cache/ondevice-view" \
   --use-angle=gles --enable-gpu-rasterization --ignore-gpu-blocklist --disable-background-timer-throttling \
   --remote-debugging-port="$DBG"
