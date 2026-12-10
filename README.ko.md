@@ -197,10 +197,6 @@ D435 → 위치 추적 → 물체 기억 → 뷰어가 한 프로세스입니다
 
 설명 문서: 연결·루프 클로저·다시 쌓기는 [docs/bridge.md](docs/bridge.md), 뷰어 세부는 [viewer/sgview/README.md](viewer/sgview/README.md).
 
-## 만든 사람들
-
-온디바이스 AI 수업 기말 프로젝트(2026). Claude Code(Claude Opus 5.5)로 만들었습니다. 연구실 녹화의 라이다 정답 위치와 우리 위치를 비교하는 에이전트 루프를 돌려, 맞을 때까지 쉬지 않고 고치게 했습니다. 모든 변경은 [CHANGELOG](CHANGELOG.md)에 있습니다.
-
 ## 라이선스
 
 [PolyForm Noncommercial License 1.0.0](LICENSE.md) — 개인 공부·연구·교육·비영리 목적으로는 자유롭게 쓰고 고치고 나눌 수 있고, **상업적 이용은 허용하지 않습니다.** 나눌 때는 `LICENSE.md` 의 저작권 표시(Required Notice)를 함께 전합니다.

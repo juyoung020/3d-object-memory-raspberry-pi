@@ -125,10 +125,6 @@ PC models: `models/ObjectSAM-416_640.onnx` (exported from `train/ObjectSAM`) and
 - **Level:** hold the camera level and press it to re-level the map.
 - **Colors:** green = visible now, orange = moved, grey = gone. Blue cone = camera (red = tracking lost).
 
-## About
-
-Final project for the On-Device AI course (2026). Built with Claude Code (Claude Opus 5.5): an agent loop compared our pose against LiDAR ground truth on a recorded lab run and kept fixing until it held; every change is in the [CHANGELOG](CHANGELOG.md).
-
 ## License
 
 [PolyForm Noncommercial License 1.0.0](LICENSE.md) — free for personal, research, educational and other noncommercial use. **Commercial use is not permitted.** Keep the Required Notice in `LICENSE.md` when sharing.
