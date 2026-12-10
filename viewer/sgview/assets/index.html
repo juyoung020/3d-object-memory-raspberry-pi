@@ -176,7 +176,7 @@
     <label class="row"><input type="checkbox" id="c_boxes"> Object boxes (state colour)</label>
     <label class="row"><input type="checkbox" id="c_struct" checked> Structural objects</label>
     <label class="row"><input type="checkbox" id="c_gone" checked> Gone objects</label>
-    <label class="row" title="off: map points and objects above 2.5 m are hidden"><input type="checkbox" id="c_ceil"> 천장 보이기 (show ceiling)</label>
+    <label class="row" title="off: map points above the highest camera + 1.2 m and ceiling objects are hidden"><input type="checkbox" id="c_ceil"> 천장 보이기 (show ceiling)</label>
     <label class="row"><input type="checkbox" id="c_walls"> Walls as 2D lines</label>
     <label class="row"><input type="checkbox" id="c_map" checked> Occupancy map</label>
     <label class="row"><input type="checkbox" id="c_robot" checked> Robot</label>
@@ -521,13 +521,10 @@ function updatePointScale() { pointUniforms.scale.value = (lodOn ? rtSize().y : 
 
 function opt(id) { const e = $(id); return e.type === "checkbox" ? e.checked : (e.tagName === "SELECT" ? e.value : parseFloat(e.value)); }
 
-// ceiling cut: a fixed height (lab and lecture room: ceiling lights hang at 2.86–2.9 m, desks and shelves stay below 2.4 m)
-const CEIL_Z = 2.5;
-function ceilZ() { return opt("c_ceil") ? 1e9 : CEIL_Z; }
 function objVisible(o) {
   if (!opt("c_struct") && o.structural) return false;
   if (!opt("c_gone") && o.state === "gone") return false;
-  if (!opt("c_ceil") && (/ceiling/i.test(o.name || "") || (o.pos && o.pos[2] > ceilZ()))) return false;
+  if (!opt("c_ceil") && /ceiling/i.test(o.name || "")) return false;
   return true;
 }
 
@@ -1295,7 +1292,7 @@ function octUpdate() {
     s.p.visible = hi > lo; if (hi > lo) s.g.setDrawRange(lo, hi - lo);
   }
   octFlush(R);
-  octUni.ceil.value = ceilZ();   // ceiling cut (ceilZ)
+  octUni.ceil.value = opt("c_ceil") || !(camTop > -1e8) ? 1e9 : camTop + 1.2;   // ceiling cut: highest camera so far + 1.2 m (about the ceiling; walls reach 2.9 m in a room scanned at 1.4–1.6 m)
   const m = R.meta; octUni.nodes.value = R.tex; octUni.vox.value = m.vox; octUni.g.value = m.g; octUni.depthL.value = m.depth;
   oct.drawn = drawn; oct.nDrawn = nDrawn;
   const el = $("octinfo"); if (el) { let segs = 0; for (const b of R.blocks.values()) segs += b.segs.length; el.textContent = `points ${(drawn / 1e6).toFixed(2)} M drawn (${nDrawn} nodes, ${segs} pools) · budget ${(octBudget() / 1e6).toFixed(1)} M · map ${R.nodes.size} nodes`; }
@@ -2602,19 +2599,32 @@ function updateEE() {
 }
 function clearEE() { eeN = 0; eeLast = null; if (eeTrace) eeTrace.geometry.setDrawRange(0, 0); invalidate(); }
 // chase view: behind and above the handheld camera, looking ahead along its horizontal heading (up/down left out: hand and trolley
-// shake tilt the camera every frame), eased over CHASE_TAU so the view glides instead of trembling with each pose
-const CHASE_TAU = 1.2;
+// shake tilt the camera every frame). It follows the smoothed handheld pose (hhCur, continuous between poses), the heading is
+// low-passed over CHASE_YAW_TAU (shake is fast, turns are slow) and the view moves on a critically damped spring (CHASE_T):
+// velocity stays continuous, so it keeps up with walking without a long lag and never jolts at a new pose
+const CHASE_T = 0.35, CHASE_YAW_TAU = 0.3;
+const chase = { yaw: 0, init: false, vt: new THREE.Vector3(), vp: new THREE.Vector3() };
+function smoothDamp(cur, tgt, vel, T, dt) {   // critically damped spring (Game Programming Gems 4, 1.10)
+  const w = 2 / T, x = w * dt, e = 1 / (1 + x + 0.48 * x * x + 0.235 * x * x * x);
+  const ch = cur.clone().sub(tgt), tmp = vel.clone().addScaledVector(ch, w).multiplyScalar(dt);
+  vel.sub(tmp.clone().multiplyScalar(w)).multiplyScalar(e);
+  cur.copy(tgt).add(ch.add(tmp).multiplyScalar(e));
+}
 function stepChase(dt) {
-  if (!opt("c_chase") || !view || !view.cam) return false;
-  const R = view.cam.R, p = view.cam.pos, f = new THREE.Vector3(R[0][2], R[1][2], 0);
-  if (f.lengthSq() < 1e-6) return false;
-  f.normalize();
+  if (!opt("c_chase") || !view || !view.cam) { chase.init = false; return false; }
+  const R = view.cam.R, f0 = new THREE.Vector3(R[0][2], R[1][2], 0);
+  if (f0.lengthSq() < 1e-6) return false;
+  const hh = hhCur.init && robotGrp && robotGrp.userData.hh;
+  const yaw = hh ? hhCur.yaw : Math.atan2(f0.y, f0.x), p = hh ? [hhCur.p.x, hhCur.p.y] : view.cam.pos;
+  if (!chase.init) { chase.yaw = yaw; chase.vt.set(0, 0, 0); chase.vp.set(0, 0, 0); chase.init = true; }
+  let d = yaw - chase.yaw; d = Math.atan2(Math.sin(d), Math.cos(d));
+  chase.yaw += d * (1 - Math.exp(-dt / CHASE_YAW_TAU));
+  const f = new THREE.Vector3(Math.cos(chase.yaw), Math.sin(chase.yaw), 0);
   autoFit = false;   // following the camera (on by default): the startup auto-fit would fight the glide
   const tgt = new THREE.Vector3(p[0] + f.x * 2.0, p[1] + f.y * 2.0, 1.5);   // between the map and the graph layers (objects 3 m, floor 5 m)
   const pos = new THREE.Vector3(p[0] - f.x * 9, p[1] - f.y * 9, 9);   // far behind and above the graph layers: the room, the camera and the whole graph in view
-  const k = 1 - Math.exp(-dt / CHASE_TAU);
-  controls.target.lerp(tgt, k); camera.position.lerp(pos, k);
-  return controls.target.distanceTo(tgt) > 1e-3 || camera.position.distanceTo(pos) > 1e-3;
+  smoothDamp(controls.target, tgt, chase.vt, CHASE_T, dt); smoothDamp(camera.position, pos, chase.vp, CHASE_T, dt);
+  return controls.target.distanceTo(tgt) > 1e-3 || camera.position.distanceTo(pos) > 1e-3 || chase.vp.lengthSq() > 1e-6 || Math.abs(d) > 1e-4;
 }
 $("c_chase").onchange = () => { autoFit = false; camGoal = null; $("b_fit").textContent = $("c_chase").checked ? "3D Follow" : "3D"; if ($("c_chase").checked && planMode) setPlan(false); invalidate(); };
 $("c_blend").onchange = invalidate; $("c_edl").onchange = invalidate; $("n_edl").onchange = invalidate; $("n_edltol").onchange = invalidate;
@@ -2783,7 +2793,11 @@ function camQuat(R) {   // OpenCV camera -> world rotation as the phone's orient
   const f = [R[0][2], R[1][2], R[2][2]], l = [-R[0][0], -R[1][0], -R[2][0]], u = [-R[0][1], -R[1][1], -R[2][1]];
   return new THREE.Quaternion().setFromRotationMatrix(new THREE.Matrix4().set(f[0], l[0], u[0], 0, f[1], l[1], u[1], 0, f[2], l[2], u[2], 0, 0, 0, 0, 1));
 }
+let hhDt = 0.07, hhLastT = 0;   // seconds between poses (EMA): 200 Hz with IMU, 11–15 Hz camera-only
 function setHandheldTarget(vc) {
+  const now = performance.now() / 1000;
+  if (hhLastT) { const g = now - hhLastT; if (g > 0.002 && g < 0.5) hhDt += (g - hhDt) * 0.2; }
+  hhLastT = now;
   hhTgt.p.set(vc.pos[0], vc.pos[1], Math.max(vc.pos[2], 0.05)); hhTgt.q.copy(camQuat(vc.R)); hhTgt.yaw = Math.atan2(vc.R[1][2], vc.R[0][2]); hhTgt.has = true;
   if (!hhCur.init) { hhCur.p.copy(hhTgt.p); hhCur.q.copy(hhTgt.q); hhCur.yaw = hhTgt.yaw; hhCur.init = true; }
 }
@@ -2796,7 +2810,7 @@ function applyHandheld() {
 }
 function stepHandheld(dt) {
   if (!hhTgt.has || !robotGrp || !robotGrp.userData.hh) return false;
-  const k = 1 - Math.exp(-dt / 0.025);   // IMU 모드는 위치가 200 Hz 로 와서 짧게: 프레임 사이 튐만 고름
+  const k = 1 - Math.exp(-dt / Math.min(0.1, Math.max(0.025, hhDt * 0.7)));   // 다음 위치가 올 때쯤 따라잡게: IMU(200 Hz) 0.025 s, 카메라만(11–15 Hz) 약 0.05–0.07 s
   let d = hhTgt.yaw - hhCur.yaw; d = Math.atan2(Math.sin(d), Math.cos(d));
   const moving = hhCur.p.distanceTo(hhTgt.p) + Math.abs(d) + (1 - Math.abs(hhCur.q.dot(hhTgt.q))) > 1e-4;
   if (!moving) return false;
@@ -2928,7 +2942,7 @@ function frame() {
   }
   gMap.visible = opt("c_map") || planMode; grid.visible = !planMode; if (planMode) floorPad.visible = false;   // plan: the 2D map is the floor (white, walls black) on the light page
   monoUni.on.value = opt("c_mono") ? 1 : 0; monoUni.zhi.value = camTop > -1e8 ? Math.max(2.0, camTop + 1.2) : 2.5;   // map shade: floor (z 0) → about the ceiling (highest camera + 1.2 m)
-  monoUni.ceil.value = planMode ? PLAN_BAND[1] : ceilZ();   // chunked map: same ceiling cut as the octree
+  monoUni.ceil.value = planMode ? PLAN_BAND[1] : opt("c_ceil") || !(camTop > -1e8) ? 1e9 : camTop + 1.2;   // chunked map: same ceiling cut as the octree
   monoUni.floor.value = planMode ? PLAN_BAND[0] : -1e9;
   updatePointScale(); octUpdate(); subLod(); renderFrame(); flushRetired(); updateLabels();
   perf.frames++; perf.renderMs += performance.now() - tr;
