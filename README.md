@@ -1,6 +1,12 @@
-# 물체 공간 기억 — 손카메라로 훑으면 보드가 방을 3D로 기억한다
+# On-Device Scene Memory
 
-[변경 기록(CHANGELOG)](CHANGELOG.md)
+**라즈베리파이 5 + DEEPX DX-M1 NPU 보드 안에서 도는 3D 물체 기억** — 손카메라로 방을 훑으면 보드가 무엇이 어디 있는지 기억하고, 말로 찾아 줍니다.
+
+[변경 기록(CHANGELOG)](CHANGELOG.md) · [발표 자료(pptx)](docs/presentation/8팀_최종발표.pptx)
+
+![실제 연구실을 돌며 보드가 3D 지도 · 물체 · 방을 쌓고 "프린터"를 찾는 모습(3 배속)](docs/cover-lab.gif)
+
+*실제 연구실(3층)을 D435 로 돈 녹화를 보드(Pi 5 + DX-M1)가 실제 속도로 처리한 화면을 3 배속으로. 아래는 3D 점 지도와 카메라 길, 위는 물체 · 방 씬그래프, 왼쪽 위는 검색("프린터"). 고화질: [cover-lab.mp4](docs/cover-lab.mp4)*
 
 RealSense D435 깊이 카메라를 손에 들고 방을 한 바퀴 훑으면, 라즈베리파이 5와 DEEPX DX-M1 NPU 보드가 다음 세 가지를 실시간으로 만들어 기억합니다.
 
@@ -8,11 +14,7 @@ RealSense D435 깊이 카메라를 손에 들고 방을 한 바퀴 훑으면, �
 - **물체 목록:** 무엇이 어디에 있는지(3D 위치, 사진, 마지막으로 본 시각)
 - **씬그래프:** 방 → 물체, 방 ↔ 방(문), 물체 ↔ 물체 관계(위·옆)
 
-계산은 모두 보드 안에서, Rust 프로그램 하나(`ondevice`)가 합니다. 카메라 위치는 위치 프로그램(RTAB-Map 의 SLAM 경로를 Rust 로 옮긴 것)이, 물체 분할은 NPU가, 지도·물체·씬그래프는 물체 기억(memmap)이, 화면은 뷰어 서버가 맡고 넷이 한 프로세스에서 돕니다.
-
-![손카메라로 책상 주위를 돌며 3D 지도·물체·방이 쌓이는 모습](docs/cover-slam.gif)
-
-*공개 영상(TUM RGB-D 사무실)을 넣은 모습. 아래는 3D 지도와 손에 든 카메라(파란 원뿔), 가운데는 찾은 물체, 위는 방입니다. 고화질: [cover-slam.mp4](docs/cover-slam.mp4)*
+계산은 모두 보드 안에서, Rust 프로그램 하나(`ondevice`)가 합니다. 카메라 위치는 위치 프로그램(RTAB-Map 의 SLAM 경로를 Rust 로 옮긴 것)이, 물체 분할(ObjectSAM)과 사진 벡터(SigLIP2)는 NPU 가 INT8 로, 지도·물체·씬그래프는 물체 기억(memmap)이, 화면은 뷰어 서버가 맡고 넷이 한 프로세스에서 돕니다. 카메라는 D435 하나만 씁니다(컬러 · 깊이 · 적외선).
 
 ## 구성
 
@@ -25,6 +27,30 @@ ondevice(한 프로세스): D435(컬러 + 깊이) → 위치(slam, 위치 추적
 - **점 지도:** Potree 방식(옥트리 단계별 상세도 + 둥근 점 + EDL 음영)으로 저장해, 뷰어는 화면에 필요한 만큼만 받아 그립니다. 루프 클로저로 위치가 고쳐지면 보관한 장면으로 지도와 물체를 다시 쌓습니다.
 - **실시간:** 처리가 밀리면 쌓인 장면을 건너뛰고 최신 장면부터 처리합니다(위치 정보는 버리지 않음). 지도 작업·다시 쌓기는 본 스레드 밖에서 돕니다.
 - **뷰어:** 서버가 페이지마다 보낸 판을 기억하고 바뀐 몫(물체 · 길 · 지도 32 칸 조각 · 점 지도 노드 · 카메라 위치)만 이진으로 밀어 줍니다(`/bstream`). 브라우저는 Web Worker 가 풀고, 점 지도는 큰 GPU 버퍼 몇 개에 바뀐 범위만 올려 그립니다.
+
+## 코드 구조
+
+| 폴더 | 하는 일 |
+|---|---|
+| [`pipeline/`](pipeline/) | 실행 파일 `ondevice`. 물체 기억(memmap): 분할 `seg.rs` · 사진 벡터 `embed.rs` · 물체 합치기 `maps.rs` · 방 나누기 `rooms.rs` · 씬그래프 `graph.rs` · 장면 보관과 다시 쌓기 `kfstore.rs` · `chunks.rs` |
+| [`slam/`](slam/README.md) | 위치 프로그램: RTAB-Map 경로를 Rust 로 옮긴 위치 추적 `odom.rs` · 루프 클로저 `loopclose/` · MegaLoc · XFeat(NPU) `lcnet.rs` · `xfeat.rs` · 그래프 최적화 `graph/` |
+| [`viewer/sgview/`](viewer/sgview/README.md) | 뷰어 서버와 브라우저 화면(`assets/index.html`, three.js): 3D 점 지도 · 물체 · 씬그래프 · 검색 |
+| [`common/`](common/) | 공통: NPU 런타임 연결 `dxrt.rs`(비동기 추론) · ONNX Runtime `ort.rs` · 스레드 · 명령줄 |
+| [`rsdriver/`](rsdriver/) | D435 입력(V4L2 · UVC 직접, Rust): 컬러 · 깊이 · 적외선 맞추기와 녹화 |
+| [`tools/`](tools/) | ONNX 손질(`npu_prep`: NPU 용 자르기 · SigLIP2 조각 입력 · 보정 자료) 과 시험 도구 |
+| [`train/ObjectSAM/`](train/ObjectSAM/README.md) | ObjectSAM 학습(벽 · 바닥을 뺀 라벨로 물체만 자르는 분할 모델) |
+| [`scripts/`](scripts/) | 보드 실행 · 시연 · 빌드 스크립트(`board_demo.sh` · `board_run.sh` · `board_view.sh` · `board_vnc.sh`) |
+| [`vocab/`](vocab/) | 물체 이름 · 구조물 판정용 SigLIP2 글 벡터 표 |
+| [`docs/`](docs/) | 설계 · 측정 기록 · 모델 만들기 · 발표 자료 |
+
+## NPU 양자화 (DX-COM 2.4.1, INT8)
+
+| 모델 | 하는 일 | 양자화 | FP32 대비 |
+|---|---|---|---|
+| ObjectSAM (YOLO26n-seg, 3.05 M) | 물체 마스크 | 후처리를 잘라 내고(`npu_prep cut`) PTQ INT8, 보정 실내 사진 300 장 · EMA, 설정 [`osam.json`](docs/npu_models.md) | cosine 0.983, 마스크 IoU 0.857, NPU 9 ms |
+| SigLIP2 vision (ViT-B/32) | 물체 이름 · 검색 벡터 | 그대로는 cosine 0.27 (attention sink 토큰의 600 가까운 값). 재학습 없이 신경망을 고침: 큰 값 토큰 고정 → 잔차 채널 회전(QuaRot) → GELU 를 2 에서 나눔 → 회전을 값 범위가 좁아지게 고름(SpinQuant), 보정 물체 사진 200 장 | cosine 0.9875(컴파일러), 보드 0.928, NPU 13.5 ms |
+
+만드는 순서와 명령은 [docs/npu_models.md](docs/npu_models.md), SigLIP2 가 왜 깨지고 어떻게 고쳤는지는 [docs/performance_log.md](docs/performance_log.md) 의 SigLIP2 절. NPU 비동기 실행(`dxrt_engine_run_async` 로 장면 여러 장을 함께 올림, 분할 8.2 → 16.1 번/초)과 앱 쪽 전처리 · 후처리는 [docs/optimization.md](docs/optimization.md).
 
 ## 되는 것
 
@@ -87,14 +113,14 @@ D435 → 위치 추적 → 물체 기억 → 뷰어가 한 프로세스입니다
 
 | 하고 싶은 것 | 명령(보드의 `~/ondevice-scene-memory` 에서) |
 |---|---|
-| **한 번에 다 켜기**(VNC + 위치 · 물체 기억 · 뷰어 서버 + 보드 화면에 뷰어) | `bash scripts/board_demo.sh` (Ctrl+C 로 모두 끝냄, 기록 `data/memory/live.log`) |
-| 같은 것을 연구실 3층 녹화로(카메라만, 8 분, 트롤리가 움직이기 30 초 전부터 실제 속도 · 15 Hz) | `bash scripts/board_demo.sh lab` (`~/rec/trolley1126_move`) |
+| **한 번에 다 켜기**(VNC + 위치 · 물체 기억 · 뷰어 서버, 뷰어는 노트북 · 폰 브라우저 `http://<보드 주소>:8091`) | `bash scripts/board_demo.sh` (Ctrl+C 로 모두 끝냄, 기록 `data/memory/live.log`) |
+| 같은 것을 연구실 3층 녹화로(7.5 분, 실제 속도 · 15 Hz, 보드 화면에 뷰어) | `bash scripts/board_demo.sh lab` (`~/rec/trolley1126_go`) |
 | 위치 · 물체 기억 · 뷰어 서버만 | `bash scripts/board_run.sh` → PC · 폰 브라우저 `http://<보드 주소>:8091` |
 | 보드 화면(HDMI)에 뷰어 | `bash scripts/board_view.sh` |
 | 보드 화면을 PC 로(VNC) | `bash scripts/board_vnc.sh` → PC 의 TigerVNC Viewer 에서 `<보드 주소>:1` |
 | 빌드 | `cargo build --release -j2 --no-default-features --features dxrt,rtabmap` |
 
-- **기본값:** 분할 `~/models/objectsam-416_640.dxnn`(ObjectSAM) · 사진 벡터 `~/models/siglip2-vision_npu.dxnn` · 이름 표 `vocab/indoor.voc` · 뷰어 `:8091` · 루프 후보 MegaLoc + XFeat 검증. IMU(ICM-42688-P, `/dev/i2c-1`)가 없으면 카메라만으로 돕니다.
+- **기본값:** 분할 `~/models/objectsam-416_640.dxnn`(ObjectSAM) · 사진 벡터 `~/models/siglip2-vision_npu.dxnn` · 이름 표 `vocab/indoor.voc` · 뷰어 `:8091` · 루프 후보 MegaLoc + XFeat 검증. 카메라(D435)만 씁니다.
 - **VNC 처음 한 번:** `sudo apt install tigervnc-scraping-server` 후 `tigervncpasswd` 로 접속 비밀번호를 정합니다. 뷰어는 색을 전체 색으로 둡니다(자동 화질은 색을 줄여 점 지도 색이 뭉개짐: TigerVNC Viewer 는 Options → Compression 에서 자동 선택을 끄고 Full color, RealVNC Viewer 는 `-Quality=High`).
 
 - **D435 입력:** 리눅스 빌드는 `rsdriver`(V4L2 · UVC 직접, Rust)로 카메라를 엽니다. 제어 기본값은 librealsense 2.59.1 과 같습니다([docs/realsense_input.md](docs/realsense_input.md)). 장면 시각은 컬러 장치 시각에 첫 장면에서 한 번 정한 시스템 시계 차이를 더한 값입니다.
@@ -129,7 +155,7 @@ D435 → 위치 추적 → 물체 기억 → 뷰어가 한 프로세스입니다
 
 - **마우스:** 끌면 돌리기, 휠은 확대·축소, 오른쪽 끌기는 이동.
 - **오른쪽 위 도구줄:** `Plan`(위에서 본 평면, `T`) · `3D`(비스듬히 본 전체, `F`) · `Demo`(천천히 자동 회전) · `High/Low`(화질) · `Settings`(설정 패널).
-- **오른쪽 아래 `Level`:** 카메라를 수평으로 든 채 누르면 지금 카메라 자세를 수평으로 삼아 지도를 다시 세웁니다(IMU 없이 숙인 채 시작해 지도가 기울었을 때).
+- **오른쪽 아래 `Level`:** 카메라를 수평으로 든 채 누르면 지금 카메라 자세를 수평으로 삼아 지도를 다시 세웁니다(숙인 채 시작해 지도가 기울었을 때).
 - **위쪽 검색창(`/` 키):** 찾을 물체를 아무 말로나(한국어 · 영어) 칩니다. 사진이 맞을 확률이 문턱을 넘는 물체가 닮은 순으로 왼쪽에 뜨고 지도에 초록 윤곽으로 표시됩니다(문턱을 넘는 물체가 없으면 사진 코사인이 가장 높은 3 개를 `near` 로 보여 줌: "tv" → 모니터). Enter 는 가장 맞는 물체로 이동.
 - **오른쪽 아래 새로고침 아이콘:** 리셋. 위치를 다시 잡고 지도를 처음부터 쌓습니다.
 - **화질:** High는 PC용(점 섞기로 가까이서도 면처럼 보임), Low는 보드·폰용입니다. Low는 돌리는 동안 절반 해상도로 가볍게 그리고 멈추면 0.2초 뒤 원래 화질로 다시 그립니다.
@@ -140,7 +166,7 @@ D435 → 위치 추적 → 물체 기억 → 뷰어가 한 프로세스입니다
 
 ## 시연 순서 — 보드, 손에 든 카메라로 방 한 바퀴
 
-1. 보드에서 `bash scripts/board_demo.sh`. 노트북은 TigerVNC Viewer 로 `<보드 주소>:1` 에 붙어 보드 화면의 뷰어를 봅니다(PC · 폰 브라우저 `http://<보드 주소>:8091` 도 됨).
+1. 보드에서 `bash scripts/board_demo.sh`. 노트북 · 폰 브라우저로 `http://<보드 주소>:8091` 을 엽니다(보드 화면은 TigerVNC Viewer 로 `<보드 주소>:1`).
 2. 카메라를 수평으로 들고 3 초 멈춘 뒤 시작합니다. 지도가 기울어 보이면 수평으로 든 채 `Level`.
 3. 천천히 걷고 천천히 돕니다(빨리 돌면 위치를 놓침). 위쪽에 주황 띠가 뜨면 이미 지도에 있는 곳으로 돌아가 잠깐 멈춥니다(붙으면 띠가 사라지고 원뿔이 파랑).
 4. 예비(실시간이 흔들릴 때): 미리 같은 방을 돈 녹화를 실시간 속도로 재생 `bash scripts/board_run.sh --rec ~/rec/<이름>`. 녹화는 실시간 실행에 `SLAM_EXTRA="--record ~/rec/<이름>"` 을 붙여 만듭니다(뷰어를 띄운 채 녹화, demo1205 는 111 초 동안 장면 빈틈 0.53 초 한 번).

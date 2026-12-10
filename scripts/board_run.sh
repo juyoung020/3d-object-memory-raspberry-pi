@@ -2,7 +2,7 @@
 # 보드(Raspberry Pi 5 + D435 + DX-M1) 실시간 실행: D435 → 위치 추적 → 물체 기억 → 뷰어(:8091) 한 프로세스.
 #   bash scripts/board_run.sh [--tum <TUM 폴더> | --rec <녹화 폴더>(카메라 + imu0.csv)](녹화 속도 그대로, RATE=0 이면 최대 속도) [ondevice 에 더 넘길 인자...]
 # 물체 기억에 넘기는 장면 간격: SEND_EVERY(기본 1 = 카메라 장면 모두, 2026-11-15 보드 23 kf/s 에서 장면 기다림 39 ms/kf 로 여유)
-# IMU 융합 모드가 기본(IMU=/dev/i2c-1, 장치가 없으면 카메라 전용). 카메라 전용으로: IMU= bash scripts/board_run.sh
+# 카메라(D435)만 쓴다. IMU 융합으로: IMU=/dev/i2c-1 bash scripts/board_run.sh
 # 위치 프로그램에 더 줄 인자: SLAM_EXTRA(예: "--stats /tmp/st.csv")
 # 루프 클로저: RTAB-Map 낱말 + MegaLoc 후보 · XFeat 검증(모델 $M/megaloc_168x224.dxnn · megaloc_head_pca1024.bin · xfeat_480x640.dxnn, 없으면 시작하지 않음)
 # 인자 없이 `bash scripts/board_run.sh` 가 시연 설정 그대로. 한 번에 VNC · 보드 화면 뷰어까지 켜려면 scripts/board_demo.sh
@@ -20,11 +20,11 @@ export ONDEVICE_MODELS=$M
 SEG=${SEG:-$M/objectsam-416_640.dxnn}
 EMB=${EMB:-$M/siglip2-vision_npu.dxnn}
 OUT=${OUT:-data/memory/live}
-IMU=${IMU-/dev/i2c-1}; [ -n "$IMU" ] && [ ! -e "$IMU" ] && IMU=
+IMU=${IMU-}; [ -n "$IMU" ] && [ ! -e "$IMU" ] && IMU=
 SRC="--realsense ${IMU:+--imu $IMU} --config docs/rtabmap_pi.ini --send-every ${SEND_EVERY:-1} --reset-file $OUT/reset.req ${SLAM_EXTRA:-}"
 if [ "${1:-}" = "--tum" ]; then SRC="--tum $2 --rate ${RATE:-1} --config docs/rtabmap_pi.ini --send-every ${SEND_EVERY:-1}"; shift 2; fi
 # 녹화 재생(카메라 + IMU): --rec <녹화 폴더>. rec_dataset.sh 꼴(cam/ + imu0.csv)과 board_all.sh 꼴(폴더 바로 아래 calib.json + imu0.csv) 둘 다.
-# imu0.csv 가 있으면 실시간 --imu 와 같은 융합 길로, 없거나 IMU= 이면 카메라 전용
+# 카메라만 재생(IMU=/dev/i2c-1 처럼 IMU 를 주고 imu0.csv 가 있으면 실시간 --imu 와 같은 융합 길로)
 # 장면 간격은 실시간 카메라(15 fps)와 같게: 녹화 fps / 15 장에 한 장만(30 Hz 녹화 = 2, STRIDE 로 바꿈)
 if [ "${1:-}" = "--rec" ]; then
   R=$2; shift 2; CAM=$R; [ -f "$R/cam/calib.json" ] && CAM=$R/cam
