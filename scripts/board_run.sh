@@ -4,7 +4,7 @@
 # 물체 기억에 넘기는 장면 간격: SEND_EVERY(기본 1 = 카메라 장면 모두, 2026-11-15 보드 23 kf/s 에서 장면 기다림 39 ms/kf 로 여유)
 # 카메라(D435)만 쓴다. IMU 융합으로: IMU=/dev/i2c-1 bash scripts/board_run.sh
 # 위치 프로그램에 더 줄 인자: SLAM_EXTRA(예: "--stats /tmp/st.csv")
-# 루프 클로저: RTAB-Map 낱말 + MegaLoc 후보 · XFeat 검증(모델 $M/megaloc_168x224.dxnn · megaloc_head_pca1024.bin · xfeat_480x640.dxnn, 없으면 시작하지 않음)
+# 루프 클로저: RTAB-Map 낱말 + MegaLoc 후보 · XFeat 검증(모델 $M/megaloc_168x224.dxnn · megaloc_head_pca1024.bin · xfeat_480x640.dxnn, 없으면 낱말 루프만)
 # 인자 없이 `bash scripts/board_run.sh` 가 시연 설정 그대로. 한 번에 VNC · 보드 화면 뷰어까지 켜려면 scripts/board_demo.sh
 # 기본 모델(MODELS=~/models):
 #   - 분할: objectsam-416_640.dxnn (ObjectSAM, 종류 없이 물체 윤곽, NPU). 이름은 사진 벡터가 가장 닮은 vocab/indoor.voc 낱말

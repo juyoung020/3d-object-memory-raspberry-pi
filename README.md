@@ -53,7 +53,7 @@ Models expected in `~/models`:
 | `objectsam-416_640.dxnn` | cutting objects out of each frame (NPU) | [release `models-v2`](https://github.com/juyoung020/3d-object-memory-raspberry-pi/releases/tag/models-v2) |
 | `siglip2-vision_npu.dxnn` | naming objects and image search (NPU) | [release `models-v2`](https://github.com/juyoung020/3d-object-memory-raspberry-pi/releases/tag/models-v2) |
 | `siglip2/` (`text_model_fp16.onnx`, `tokenizer.json`) | turning your search words into vectors | Hugging Face `google/siglip2-base-patch32-256`, text model exported to ONNX |
-| `megaloc_168x224.dxnn` · `megaloc_head_pca1024.bin` · `xfeat_480x640.dxnn` | recognizing places you visited before (NPU) | build them with [docs/loop_closure_npu.md](docs/loop_closure_npu.md) |
+| `megaloc_168x224.dxnn` · `megaloc_head_pca1024.bin` · `xfeat_480x640.dxnn` | optional: better recognition of places you visited before (NPU). Without them, loop closure uses visual words only | build them with [docs/loop_closure_npu.md](docs/loop_closure_npu.md) |
 
 Other ways to run:
 
