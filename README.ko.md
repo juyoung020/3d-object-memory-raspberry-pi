@@ -1,4 +1,4 @@
-# On-Device Scene Memory
+# 라즈베리파이 3D 물체 기억
 
 [English](README.md) · **한국어**
 

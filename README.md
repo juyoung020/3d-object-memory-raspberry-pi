@@ -1,4 +1,4 @@
-# On-Device Scene Memory
+# 3D Object Memory on Raspberry Pi
 
 **English** · [한국어](README.ko.md)
 
