@@ -46,14 +46,14 @@ bash scripts/board_demo.sh
 
 브라우저로 `http://<보드 주소>:8091` 을 열고 걷기 시작하면 됩니다. `Ctrl+C` 로 모두 끕니다.
 
-`~/models` 에 둘 모델([릴리스 `models-v2`](https://github.com/juyoung020/3d-object-memory-raspberry-pi/releases/tag/models-v2)):
+`~/models` 에 둘 모델:
 
-| 파일 | 쓰임 |
-|---|---|
-| `objectsam-416_640.dxnn` | 장면에서 물체 잘라 내기(NPU) |
-| `siglip2-vision_npu.dxnn` | 물체 이름 붙이기 · 사진 검색(NPU) |
-| `megaloc_168x224.dxnn` · `megaloc_head_pca1024.bin` · `xfeat_480x640.dxnn` | 전에 와 본 곳 알아보기(NPU) |
-| `siglip2/` (`text_model_fp16.onnx`, `tokenizer.json`) | 검색어를 벡터로 |
+| 파일 | 쓰임 | 받는 곳 |
+|---|---|---|
+| `objectsam-416_640.dxnn` | 장면에서 물체 잘라 내기(NPU) | [릴리스 `models-v2`](https://github.com/juyoung020/3d-object-memory-raspberry-pi/releases/tag/models-v2) |
+| `siglip2-vision_npu.dxnn` | 물체 이름 붙이기 · 사진 검색(NPU) | [릴리스 `models-v2`](https://github.com/juyoung020/3d-object-memory-raspberry-pi/releases/tag/models-v2) |
+| `siglip2/` (`text_model_fp16.onnx`, `tokenizer.json`) | 검색어를 벡터로 | Hugging Face `google/siglip2-base-patch32-256` 의 글 모델을 ONNX 로 |
+| `megaloc_168x224.dxnn` · `megaloc_head_pca1024.bin` · `xfeat_480x640.dxnn` | 전에 와 본 곳 알아보기(NPU) | [docs/loop_closure_npu.md](docs/loop_closure_npu.md) 대로 만듦 |
 
 다른 실행 방법:
 
