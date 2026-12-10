@@ -435,13 +435,13 @@
 - 검색이 치는 동안 밀려 먹통이던 것: 페이지는 150 ms 뒤 `fast=1` 로 먼저 묻고(글자 · 아는 낱말 · 전에 계산한 질의, 처리 루프에서 바로 답) "pending" 이면 글 인코더 답을 다시 받는다. 새 글자는 앞 요청을 취소하고 서버는 끊긴 검색을 건너뛰며 같은 질의는 한 번만 계산(검색 풀 4 일꾼). 뷰어 `--vocab` 에 물체 이름 표(`indoor.voc`)도 넣어 저장된 이름은 인코더를 돌리지 않는다(빠졌던 16 개 이름이 새 물체마다 2 – 3 초씩 걸렸음).
 - 모델 설정 필드 순서로 초기화가 깨지던 문제.
 
-[Unreleased]: https://github.com/juyoung020/ondevice-scene-memory/compare/v0.9.0...HEAD
-[0.9.0]: https://github.com/juyoung020/ondevice-scene-memory/compare/v0.8.0...v0.9.0
-[0.8.0]: https://github.com/juyoung020/ondevice-scene-memory/compare/v0.7.0...v0.8.0
-[0.7.0]: https://github.com/juyoung020/ondevice-scene-memory/compare/v0.6.0...v0.7.0
-[0.6.0]: https://github.com/juyoung020/ondevice-scene-memory/compare/v0.5.0...v0.6.0
-[0.5.0]: https://github.com/juyoung020/ondevice-scene-memory/compare/v0.4.0...v0.5.0
-[0.4.0]: https://github.com/juyoung020/ondevice-scene-memory/compare/v0.3.0...v0.4.0
-[0.3.0]: https://github.com/juyoung020/ondevice-scene-memory/compare/v0.2.0...v0.3.0
-[0.2.0]: https://github.com/juyoung020/ondevice-scene-memory/compare/v0.1.0...v0.2.0
-[0.1.0]: https://github.com/juyoung020/ondevice-scene-memory/releases/tag/v0.1.0
+[Unreleased]: https://github.com/juyoung020/3d-object-memory-raspberry-pi/compare/v0.9.0...HEAD
+[0.9.0]: https://github.com/juyoung020/3d-object-memory-raspberry-pi/compare/v0.8.0...v0.9.0
+[0.8.0]: https://github.com/juyoung020/3d-object-memory-raspberry-pi/compare/v0.7.0...v0.8.0
+[0.7.0]: https://github.com/juyoung020/3d-object-memory-raspberry-pi/compare/v0.6.0...v0.7.0
+[0.6.0]: https://github.com/juyoung020/3d-object-memory-raspberry-pi/compare/v0.5.0...v0.6.0
+[0.5.0]: https://github.com/juyoung020/3d-object-memory-raspberry-pi/compare/v0.4.0...v0.5.0
+[0.4.0]: https://github.com/juyoung020/3d-object-memory-raspberry-pi/compare/v0.3.0...v0.4.0
+[0.3.0]: https://github.com/juyoung020/3d-object-memory-raspberry-pi/compare/v0.2.0...v0.3.0
+[0.2.0]: https://github.com/juyoung020/3d-object-memory-raspberry-pi/compare/v0.1.0...v0.2.0
+[0.1.0]: https://github.com/juyoung020/3d-object-memory-raspberry-pi/releases/tag/v0.1.0

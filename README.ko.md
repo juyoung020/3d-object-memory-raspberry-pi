@@ -35,7 +35,7 @@
 
 ```bash
 # 1. NPU 런타임과 RTAB-Map 설치(처음 한 번): docs/board_bridge.md
-git clone https://github.com/juyoung020/ondevice-scene-memory.git && cd ondevice-scene-memory
+git clone https://github.com/juyoung020/3d-object-memory-raspberry-pi.git && cd 3d-object-memory-raspberry-pi
 
 # 2. 빌드(Pi 5 에서 약 5 분)
 cargo build --release -j2 --no-default-features --features dxrt,rtabmap
@@ -46,7 +46,7 @@ bash scripts/board_demo.sh
 
 브라우저로 `http://<보드 주소>:8091` 을 열고 걷기 시작하면 됩니다. `Ctrl+C` 로 모두 끕니다.
 
-`~/models` 에 둘 모델([릴리스 `models-v2`](https://github.com/juyoung020/ondevice-scene-memory/releases/tag/models-v2)):
+`~/models` 에 둘 모델([릴리스 `models-v2`](https://github.com/juyoung020/3d-object-memory-raspberry-pi/releases/tag/models-v2)):
 
 | 파일 | 쓰임 |
 |---|---|

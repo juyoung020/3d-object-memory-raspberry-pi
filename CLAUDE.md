@@ -16,7 +16,7 @@
 - 호환이 깨지는 변경(view.json 형식, 명령 인자 기본값, 모델 교체)은 `**호환 변경:**` 을 붙여 적는다.
 - 같은 기능을 여러 번 고쳤으면 마지막 상태 한 줄로. 커밋 전에 `[Unreleased]` 전체를 다시 읽고 낡은 항목은 고치거나 지운다.
 - 거둬들인 버전은 제목에 `[YANKED]`.
-- 맨 아래 비교 링크: `[Unreleased]: https://github.com/juyoung020/ondevice-scene-memory/compare/vX.Y.Z...HEAD`, `[X.Y.Z]: .../compare/vPREV...vX.Y.Z`.
+- 맨 아래 비교 링크: `[Unreleased]: https://github.com/juyoung020/3d-object-memory-raspberry-pi/compare/vX.Y.Z...HEAD`, `[X.Y.Z]: .../compare/vPREV...vX.Y.Z`.
 
 ### 버전 번호와 릴리스
 - 1.0.0 전까지 `0.y.z`. MINOR = 파이프라인 단계가 새로 되거나 결과 형식이 바뀜, PATCH = 버그 수정·튜닝·문서. `1.0.0` = Pi5 + DX-M1 온보드 엔드투엔드 완성.

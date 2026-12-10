@@ -5,7 +5,7 @@
 set -euo pipefail
 BRANCH=${1:-main}
 DIR=${2:-$HOME/ondevice}
-URL=https://github.com/juyoung020/ondevice-scene-memory.git
+URL=https://github.com/juyoung020/3d-object-memory-raspberry-pi.git
 
 if [ -d "$DIR/.git" ]; then
   git -C "$DIR" fetch origin "$BRANCH"

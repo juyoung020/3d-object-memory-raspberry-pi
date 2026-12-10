@@ -35,7 +35,7 @@ On the board:
 
 ```bash
 # 1. One-time setup of the NPU runtime and RTAB-Map: see docs/board_bridge.md
-git clone https://github.com/juyoung020/ondevice-scene-memory.git && cd ondevice-scene-memory
+git clone https://github.com/juyoung020/3d-object-memory-raspberry-pi.git && cd 3d-object-memory-raspberry-pi
 
 # 2. Build (about 5 minutes on the Pi 5)
 cargo build --release -j2 --no-default-features --features dxrt,rtabmap
@@ -46,7 +46,7 @@ bash scripts/board_demo.sh
 
 Open `http://<board-address>:8091` in a browser and start walking. `Ctrl+C` stops everything.
 
-Models expected in `~/models` ([release `models-v2`](https://github.com/juyoung020/ondevice-scene-memory/releases/tag/models-v2)):
+Models expected in `~/models` ([release `models-v2`](https://github.com/juyoung020/3d-object-memory-raspberry-pi/releases/tag/models-v2)):
 
 | File | Used for |
 |---|---|

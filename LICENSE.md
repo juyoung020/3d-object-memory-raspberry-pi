@@ -1,6 +1,6 @@
 Copyright (c) 2026 juyoung020
 
-Required Notice: Copyright (c) 2026 juyoung020 (https://github.com/juyoung020/ondevice-scene-memory)
+Required Notice: Copyright (c) 2026 juyoung020 (https://github.com/juyoung020/3d-object-memory-raspberry-pi)
 
 # PolyForm Noncommercial License 1.0.0
 
